@@ -1,0 +1,39 @@
+--- a/dlls/user32/win.c	2026-11-27 21:45:50.000000000 +0100
++++ b/dlls/user32/win.c	2026-12-07 13:45:20.798483214 +0100
+@@ -1232,6 +1232,25 @@
+ }
+ 
+ 
++/***********************************************************************
++ *		InheritWindowMonitor (USER32.@)
++ *
++ * Makes a window use the monitor (and therefore DPI) of another window.
++ * Wine places windows by their own position, so accepting the call is enough.
++ */
++BOOL WINAPI InheritWindowMonitor( HWND hwnd, HWND inherit )
++{
++    FIXME( "hwnd %p, inherit %p semi-stub.\n", hwnd, inherit );
++
++    if (!IsWindow( hwnd ) || (inherit && !IsWindow( inherit )))
++    {
++        SetLastError( ERROR_INVALID_WINDOW_HANDLE );
++        return FALSE;
++    }
++    return TRUE;
++}
++
++
+ /*******************************************************************
+  *		GetTopWindow (USER32.@)
+  */
+--- a/dlls/user32/user32.spec	2026-11-27 21:45:50.000000000 +0100
++++ b/dlls/user32/user32.spec	2026-12-07 13:45:20.798623618 +0100
+@@ -742,7 +742,7 @@
+ @ stdcall InSendMessage()
+ @ stdcall InSendMessageEx(ptr)
+ @ stdcall InflateRect(ptr long long)
+-# @ stub InheritWindowMonitor
++@ stdcall InheritWindowMonitor(long long)
+ # @ stub InitDManipHook
+ # @ stub InitializeGenericHidInjection
+ # @ stub InitializeInputDeviceInjection

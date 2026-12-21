@@ -1,0 +1,273 @@
+--- a/dlls/dcomp/dcomp_private.h
++++ b/dlls/dcomp/dcomp_private.h
+@@ -33,6 +33,7 @@
+     HANDLE thread;
+     BOOL exit_thread;
+     BOOL thread_exited;
++    LONG commit_count;
+     int version;
+     LONG ref;
+ };
+@@ -58,6 +59,7 @@
+     UINT height;
+     DXGI_FORMAT pixel_format;
+     DXGI_ALPHA_MODE alpha_mode;
++    UINT draw_count;
+     LONG ref;
+ };
+ 
+@@ -69,6 +71,9 @@
+     BOOL topmost;
+     HWND hwnd;
+     HANDLE shared_visual_handle;
++    UINT64 last_signature; /* state of the target when it was last composited */
++    DWORD last_composite; /* tick count of the last composition */
++    UINT redraw_count; /* number of frames to composite even without changes */
+     struct list entry;
+     LONG ref;
+ };
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -643,9 +643,10 @@
+                 return hr;
+             }
+ 
+-            /* The front buffer is the last back buffer because the composition swapchain must
+-                     * be created with DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL */
+-            hr = IDXGISwapChain1_GetBuffer(swapchain, 0, &IID_IDXGISurface,
++            /* Presenting rotates the buffers of flip model swapchains, which leaves the frame that
++             * was presented last in the last buffer. Buffer 0 is the one that is drawn to next. */
++            hr = IDXGISwapChain1_GetBuffer(swapchain, swapchain_desc.SwapEffect == DXGI_SWAP_EFFECT_DISCARD
++                                           ? 0 : swapchain_desc.BufferCount - 1, &IID_IDXGISurface,
+                                            (void **)&dxgi_surface);
+             IDXGISwapChain1_Release(swapchain);
+             if (FAILED(hr))
+@@ -700,6 +701,119 @@
+ }
+ 
+ 
++static UINT64 hash_data(UINT64 hash, const void *data, SIZE_T size)
++{
++    const BYTE *ptr = data;
++
++    while (size--)
++        hash = (hash ^ *ptr++) * 0x100000001b3ull; /* FNV-1a */
++    return hash;
++}
++
++/* Hash everything that affects the composition of a visual tree */
++static UINT64 get_visual_signature(const struct composition_visual *visual, UINT64 hash)
++{
++    const struct composition_visual *child_visual;
++
++    if (visual->shared_visual_handle)
++    {
++        struct composition_visual *root = shared_visual_target_get_root(visual->shared_visual_handle);
++        if (root)
++            hash = get_visual_signature(root, hash);
++    }
++
++    hash = hash_data(hash, &visual, sizeof(visual));
++    hash = hash_data(hash, &visual->content, sizeof(visual->content));
++    if (visual->content)
++    {
++        UINT count = 0;
++
++        if (IsEqualGUID(&visual->content_iid, &IID_IDXGISwapChain1))
++        {
++            IDXGISwapChain1 *swapchain;
++
++            if (SUCCEEDED(IUnknown_QueryInterface(visual->content, &IID_IDXGISwapChain1, (void **)&swapchain)))
++            {
++                IDXGISwapChain1_GetLastPresentCount(swapchain, &count);
++                IDXGISwapChain1_Release(swapchain);
++            }
++        }
++        else if (IsEqualGUID(&visual->content_iid, &IID_IDCompositionSurface))
++        {
++            IDCompositionSurface *surface;
++
++            if (SUCCEEDED(IUnknown_QueryInterface(visual->content, &IID_IDCompositionSurface, (void **)&surface)))
++            {
++                count = impl_from_IDCompositionSurface(surface)->draw_count;
++                IDCompositionSurface_Release(surface);
++            }
++        }
++        hash = hash_data(hash, &count, sizeof(count));
++    }
++
++    LIST_FOR_EACH_ENTRY(child_visual, &visual->child_visuals, struct composition_visual, entry)
++        hash = get_visual_signature(child_visual, hash);
++
++    return hash;
++}
++
++/* The contents of a target are drawn to its window, which may get erased without us knowing. Redraw
++ * them for a few frames after each change, then only from time to time. */
++#define TARGET_REDRAW_FRAMES 3
++#define TARGET_REDRAW_PERIOD 250
++
++static BOOL target_needs_composite(struct composition_device *device, struct composition_target *target)
++{
++    UINT64 signature = 0xcbf29ce484222325ull;
++    DWORD style, now = GetTickCount();
++    BOOL visible = FALSE;
++    char buffer[1024];
++    HRGN region;
++    RECT rect;
++    DWORD size;
++    HDC hdc;
++
++    style = DCX_USESTYLE | DCX_CACHE;
++    if (!target->topmost)
++        style |= DCX_CLIPCHILDREN;
++    if (!(hdc = GetDCEx(target->hwnd, 0, style)))
++        return FALSE;
++    if ((region = CreateRectRgn(0, 0, 0, 0)))
++    {
++        if (GetRandomRgn(hdc, region, SYSRGN) == 1 && GetRgnBox(region, &rect) > NULLREGION)
++        {
++            visible = TRUE;
++            signature = hash_data(signature, &rect, sizeof(rect));
++            if ((size = GetRegionData(region, sizeof(buffer), (RGNDATA *)buffer)) && size <= sizeof(buffer))
++                signature = hash_data(signature, buffer, size);
++        }
++        DeleteObject(region);
++    }
++    ReleaseDC(target->hwnd, hdc);
++
++    if (!visible)
++    {
++        target->last_signature = 0;
++        return FALSE;
++    }
++
++    signature = hash_data(signature, &device->commit_count, sizeof(device->commit_count));
++    signature = get_visual_signature(impl_from_IDCompositionVisual(target->root), signature);
++    if (signature != target->last_signature)
++    {
++        target->last_signature = signature;
++        target->redraw_count = TARGET_REDRAW_FRAMES;
++    }
++
++    if (target->redraw_count)
++        target->redraw_count--;
++    else if (now - target->last_composite < TARGET_REDRAW_PERIOD)
++        return FALSE;
++
++    target->last_composite = now;
++    return TRUE;
++}
++
+ static DWORD WINAPI composite_thread_proc(void *iface)
+ {
+     struct composition_device *device = impl_from_IDCompositionDevice(iface);
+@@ -732,6 +846,12 @@
+             if (target->shared_visual_handle)
+                 continue;
+ 
++            if (!target_needs_composite(device, target))
++            {
++                count++;
++                continue;
++            }
++
+             visual = impl_from_IDCompositionVisual(target->root);
+             if (SUCCEEDED(do_composite(target, visual)))
+                 count++;
+@@ -764,6 +884,7 @@
+     FIXME("iface %p semi-stub!\n", iface);
+ 
+     dcomp_lock();
++    device->commit_count++;
+ 
+     if (!device->thread || device->thread_exited)
+     {
+--- a/dlls/dcomp/surface.c
++++ b/dlls/dcomp/surface.c
+@@ -246,6 +246,7 @@
+     ID3D11Device_Release(d3d11_device);
+ 
+     SetRectEmpty(&surface->draw_rect);
++    surface->draw_count++;
+     return S_OK;
+ }
+ 
+--- a/dlls/dxgi/swapchain.c
++++ b/dlls/dxgi/swapchain.c
+@@ -797,6 +797,59 @@
+     return DXGI_ERROR_INVALID_CALL;
+ }
+ 
++/* Only the dirty rectangles of the back buffer are valid in a partial presentation. The rest of the
++ * frame is carried over from the previous one, which is in the last buffer of a flip model swapchain. */
++static void d3d11_swapchain_copy_clean_region(struct d3d11_swapchain *swapchain,
++        const DXGI_PRESENT_PARAMETERS *parameters)
++{
++    struct wined3d_device_context *context;
++    struct wined3d_texture *src, *dst;
++    struct wined3d_swapchain_desc desc;
++    HRGN clean, dirty;
++    RGNDATA *data;
++    RECT *rects;
++    DWORD size;
++    UINT i;
++
++    wined3d_mutex_lock();
++    wined3d_swapchain_get_desc(swapchain->wined3d_swapchain, &desc);
++    wined3d_mutex_unlock();
++
++    if (desc.swap_effect != WINED3D_SWAP_EFFECT_FLIP_SEQUENTIAL || desc.backbuffer_count < 2
++            || !swapchain->present_count)
++        return;
++
++    clean = CreateRectRgn(0, 0, desc.backbuffer_width, desc.backbuffer_height);
++    for (i = 0; i < parameters->DirtyRectsCount; ++i)
++    {
++        dirty = CreateRectRgnIndirect(&parameters->pDirtyRects[i]);
++        CombineRgn(clean, clean, dirty, RGN_DIFF);
++        DeleteObject(dirty);
++    }
++
++    size = GetRegionData(clean, 0, NULL);
++    if (size && (data = malloc(size)))
++    {
++        GetRegionData(clean, size, data);
++        rects = (RECT *)data->Buffer;
++
++        wined3d_mutex_lock();
++        context = wined3d_device_get_immediate_context(wined3d_swapchain_get_device(swapchain->wined3d_swapchain));
++        dst = wined3d_swapchain_get_back_buffer(swapchain->wined3d_swapchain, 0);
++        src = wined3d_swapchain_get_back_buffer(swapchain->wined3d_swapchain, desc.backbuffer_count - 1);
++        for (i = 0; i < data->rdh.nCount; ++i)
++        {
++            struct wined3d_box box = {rects[i].left, rects[i].top, rects[i].right, rects[i].bottom, 0, 1};
++
++            wined3d_device_context_copy_sub_resource_region(context, wined3d_texture_get_resource(dst), 0,
++                    box.left, box.top, 0, wined3d_texture_get_resource(src), 0, &box, 0);
++        }
++        wined3d_mutex_unlock();
++        free(data);
++    }
++    DeleteObject(clean);
++}
++
+ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_Present1(IDXGISwapChain4 *iface,
+         UINT sync_interval, UINT flags, const DXGI_PRESENT_PARAMETERS *present_parameters)
+ {
+@@ -806,7 +859,14 @@
+             iface, sync_interval, flags, present_parameters);
+ 
+     if (present_parameters)
+-        FIXME("Ignored present parameters %p.\n", present_parameters);
++    {
++        TRACE("%u dirty rects, scroll rect %s.\n", present_parameters->DirtyRectsCount,
++                wine_dbgstr_rect(present_parameters->pScrollRect));
++        if (present_parameters->pScrollRect)
++            FIXME("Ignored scroll rect %s.\n", wine_dbgstr_rect(present_parameters->pScrollRect));
++        if (present_parameters->DirtyRectsCount && !(flags & DXGI_PRESENT_TEST) && sync_interval <= 4)
++            d3d11_swapchain_copy_clean_region(swapchain, present_parameters);
++    }
+ 
+     return d3d11_swapchain_present(swapchain, sync_interval, flags);
+ }

@@ -1,0 +1,439 @@
+--- a/dlls/win32u/dce.c
++++ b/dlls/win32u/dce.c
+@@ -1648,7 +1648,8 @@
+         {
+             INT type = NtGdiGetAppClipBox( hdc, clip_rect );
+ 
+-            if (flags & UPDATE_ERASE)
++            if ((flags & UPDATE_ERASE) && paint_layered_child_window( hwnd )) need_erase = FALSE;
++            else if (flags & UPDATE_ERASE)
+             {
+                 /* don't erase if the clip box is empty */
+                 if (type != NULLREGION)
+--- a/dlls/win32u/font.c
++++ b/dlls/win32u/font.c
+@@ -2417,6 +2417,66 @@
+     return font;
+ }
+ 
++/* Rendered glyphs of a font. It is a direct mapped cache, colliding glyphs replace each other. */
++#define GLYPH_OUTLINE_CACHE_SIZE  256
++#define GLYPH_OUTLINE_MAX_SIZE    16384
++
++struct glyph_outline
++{
++    UINT         index;
++    UINT         format;
++    BOOL         tategaki;
++    GLYPHMETRICS gm;
++    ABC          abc;
++    DWORD        size;
++    BYTE         data[1];
++};
++
++static void free_glyph_outlines( struct gdi_font *font )
++{
++    UINT i;
++
++    if (!font->outlines) return;
++    for (i = 0; i < GLYPH_OUTLINE_CACHE_SIZE; i++) free( font->outlines[i] );
++    free( font->outlines );
++}
++
++/* get a glyph without additional transform from the cache, adding it if necessary */
++static const struct glyph_outline *get_cached_glyph_outline( struct gdi_font *font, UINT index, UINT format,
++                                                             BOOL tategaki )
++{
++    struct glyph_outline *outline, **slot;
++    GLYPHMETRICS gm;
++    DWORD size;
++    ABC abc;
++
++    if (!font->outlines && !(font->outlines = calloc( GLYPH_OUTLINE_CACHE_SIZE, sizeof(*font->outlines) )))
++        return NULL;
++
++    slot = &font->outlines[(index ^ (format * 31)) % GLYPH_OUTLINE_CACHE_SIZE];
++    if ((outline = *slot) && outline->index == index && outline->format == format && outline->tategaki == tategaki)
++        return outline;
++
++    size = font_funcs->get_glyph_outline( font, index, format, &gm, &abc, 0, NULL, NULL, tategaki );
++    if (size == GDI_ERROR || size > GLYPH_OUTLINE_MAX_SIZE) return NULL;
++    if (!(outline = calloc( 1, offsetof( struct glyph_outline, data[size + 1] )))) return NULL;
++    if (size && font_funcs->get_glyph_outline( font, index, format, &gm, &abc, size, outline->data,
++                                               NULL, tategaki ) != size)
++    {
++        free( outline );
++        return NULL;
++    }
++    outline->index    = index;
++    outline->format   = format;
++    outline->tategaki = tategaki;
++    outline->gm       = gm;
++    outline->abc      = abc;
++    outline->size     = size;
++    free( *slot );
++    *slot = outline;
++    return outline;
++}
++
+ static void free_gdi_font( struct gdi_font *font )
+ {
+     DWORD i;
+@@ -2435,6 +2495,7 @@
+     free( font->otm.otmpFaceName );
+     free( font->otm.otmpFullName );
+     free( font->gm );
++    free_glyph_outlines( font );
+     free( font->kern_pairs );
+     free( font->gsub_table );
+     free( font );
+@@ -3781,6 +3842,24 @@
+     if (format == GGO_METRICS && !mat && get_gdi_font_glyph_metrics( font, index, &gm, &abc ))
+         goto done;
+ 
++    if (format != GGO_METRICS && !mat)
++    {
++        const struct glyph_outline *outline = get_cached_glyph_outline( font, index, format, tategaki );
++
++        if (outline)
++        {
++            if (buf && buflen)
++            {
++                if (outline->size > buflen) return GDI_ERROR;
++                memcpy( buf, outline->data, outline->size );
++            }
++            gm  = outline->gm;
++            abc = outline->abc;
++            ret = outline->size;
++            goto done;
++        }
++    }
++
+     ret = font_funcs->get_glyph_outline( font, index, format, &gm, &abc, buflen, buf, mat, tategaki );
+     if (ret == GDI_ERROR) return ret;
+ 
+--- a/dlls/win32u/ntgdi_private.h
++++ b/dlls/win32u/ntgdi_private.h
+@@ -263,6 +263,7 @@
+     DWORD                  refcount;
+     DWORD                  gm_size;
+     struct glyph_metrics **gm;
++    struct glyph_outline **outlines;    /* cached glyph bitmaps and outlines */
+     OUTLINETEXTMETRICW     otm;
+     KERNINGPAIR           *kern_pairs;
+     int                    kern_count;
+--- a/dlls/win32u/ntuser_private.h
++++ b/dlls/win32u/ntuser_private.h
+@@ -72,6 +72,7 @@
+     int                swap_interval; /* OpenGL surface swap interval */
+     int                pixel_format;  /* Pixel format set by the graphics driver */
+     int                clip_clients;  /* Has client surfaces that needs to be clipped out */
++    HBITMAP            layered_bitmap; /* last UpdateLayeredWindow contents, for child windows only */
+ } WND;
+ 
+ /* WND flags values */
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -198,6 +198,7 @@
+ extern RECT rect_thread_to_win_dpi( HWND hwnd, RECT rect );
+ extern HMONITOR monitor_from_window( HWND hwnd, UINT flags, UINT dpi );
+ extern MONITORINFO monitor_info_from_rect( RECT rect, UINT dpi );
++extern BOOL paint_layered_child_window( HWND hwnd );
+ extern MONITORINFO monitor_info_from_window( HWND hwnd, UINT flags );
+ extern UINT monitor_dpi_from_rect( RECT rect, UINT dpi, struct ratio *scale );
+ extern BOOL update_display_cache( BOOL force );
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -2155,6 +2155,27 @@
+ }
+ 
+ 
++/* Maximized windows extend past the work area by their (hidden) resize borders. When the window draws
++ * its own frame there is nothing for the WM to decorate, but the borders still have to be cropped. */
++static RECT get_undecorated_visible_rect( HWND hwnd, UINT style, const struct window_rects *rects )
++{
++    int border = get_system_metrics( SM_CXSIZEFRAME ) + get_system_metrics( SM_CXPADDEDBORDER );
++    const RECT *window = &rects->window;
++    MONITORINFO info;
++    RECT work;
++
++    if ((style & (WS_MAXIMIZE | WS_MINIMIZE | WS_CHILD | WS_THICKFRAME)) != (WS_MAXIMIZE | WS_THICKFRAME)) return *window;
++
++    info = monitor_info_from_rect( *window, get_thread_dpi() );
++    work = info.rcWork;
++    if (work.left - window->left < 0 || work.left - window->left > border ||
++        work.top - window->top < 0 || work.top - window->top > border ||
++        window->right - work.right < 0 || window->right - work.right > border ||
++        window->bottom - work.bottom < 0 || window->bottom - work.bottom > border) return *window;
++
++    return work;
++}
++
+ static RECT get_visible_rect( HWND hwnd, BOOL shaped, UINT style, UINT ex_style, const struct window_rects *rects )
+ {
+     UINT dpi = get_dpi_for_window( hwnd );
+@@ -2177,7 +2198,7 @@
+     /* if client rect extends into non-visible area, use the full window rect */
+     if (rects->client.top < visible_rect.top || rects->client.left < visible_rect.left ||
+         rects->client.bottom > visible_rect.bottom || rects->client.right > visible_rect.right)
+-        visible_rect = rects->window;
++        visible_rect = get_undecorated_visible_rect( hwnd, style, rects );
+ 
+     TRACE( "hwnd %p, rects %s, style %#x, ex_style %#x -> visible_rect %s\n", hwnd,
+            debugstr_window_rects( rects ), style, ex_style, wine_dbgstr_rect( &visible_rect ) );
+@@ -2526,6 +2547,7 @@
+                                         get_driver_window_surface( new_surface, scale ) );
+         invalidate_opengl_swapchains( toplevel, hwnd );
+         update_client_surfaces( toplevel );
++        if (is_child && (swp_flags & (SWP_SHOWWINDOW | SWP_FRAMECHANGED))) paint_layered_child_window( hwnd );
+     }
+ 
+     return ret;
+@@ -2719,6 +2741,91 @@
+     return ret;
+ }
+ 
++/* Present again the last contents of the client surfaces below a child window whose area has changed,
++ * the application may not render a new frame for a while. */
++static void refresh_client_surfaces( HWND toplevel )
++{
++    struct client_surface *surface;
++    HDC hdc;
++
++    pthread_mutex_lock( &surfaces_lock );
++    LIST_FOR_EACH_ENTRY( surface, &client_surfaces, struct client_surface, entry )
++    {
++        if (!surface->hwnd || surface->toplevel != toplevel || !surface->offscreen) continue;
++        if (!(hdc = NtUserGetDCEx( surface->hwnd, 0, DCX_CACHE | DCX_USESTYLE ))) continue;
++        surface->funcs->present( surface, hdc );
++        NtUserReleaseDC( surface->hwnd, hdc );
++    }
++    pthread_mutex_unlock( &surfaces_lock );
++}
++
++/* Draw the last UpdateLayeredWindow contents of a layered child window, return FALSE if it has none. */
++BOOL paint_layered_child_window( HWND hwnd )
++{
++    HBITMAP bitmap, old;
++    HDC hdc, hdc_mem;
++    SIZE size;
++    WND *win;
++
++    if (!(win = get_win_ptr( hwnd )) || win == WND_DESKTOP || win == WND_OTHER_PROCESS) return FALSE;
++    bitmap = (win->dwExStyle & WS_EX_LAYERED) ? win->layered_bitmap : 0;
++    size.cx = win->rects.window.right - win->rects.window.left;
++    size.cy = win->rects.window.bottom - win->rects.window.top;
++    release_win_ptr( win );
++    if (!bitmap) return FALSE;
++
++    if (!(hdc = NtUserGetDCEx( hwnd, 0, DCX_CACHE | DCX_WINDOW ))) return FALSE;
++    if ((hdc_mem = NtGdiCreateCompatibleDC( hdc )))
++    {
++        old = NtGdiSelectBitmap( hdc_mem, bitmap );
++        NtGdiBitBlt( hdc, 0, 0, size.cx, size.cy, hdc_mem, 0, 0, SRCCOPY, 0, 0 );
++        NtGdiSelectBitmap( hdc_mem, old );
++        NtGdiDeleteObjectApp( hdc_mem );
++    }
++    NtUserReleaseDC( hwnd, hdc );
++    return TRUE;
++}
++
++/* Child windows don't have their own driver surface, so draw the contents of layered child windows into
++ * the parent surface, blended over black as we cannot blend them with what is presented below. */
++static BOOL update_layered_child_window( HWND hwnd, const struct window_rects *rects, HDC hdc_src, const POINT *pts_src,
++                                         const BLENDFUNCTION *blend, DWORD flags )
++{
++    BLENDFUNCTION src_blend = { AC_SRC_OVER, 0, 255, 0 };
++    int width = rects->window.right - rects->window.left, height = rects->window.bottom - rects->window.top;
++    HBITMAP bitmap = 0, old;
++    POINT src = {0};
++    BOOL ret = FALSE;
++    HDC hdc, hdc_mem;
++    WND *win;
++
++    if ((flags & ULW_ALPHA) && blend) src_blend = *blend;
++    if (pts_src) src = *pts_src;
++
++    if (!(hdc = NtUserGetDCEx( hwnd, 0, DCX_CACHE | DCX_WINDOW ))) return FALSE;
++    if ((hdc_mem = NtGdiCreateCompatibleDC( hdc )) && (bitmap = NtGdiCreateCompatibleBitmap( hdc, width, height )))
++    {
++        old = NtGdiSelectBitmap( hdc_mem, bitmap );
++        NtGdiPatBlt( hdc_mem, 0, 0, width, height, BLACKNESS );
++        ret = NtGdiAlphaBlend( hdc_mem, 0, 0, width, height, hdc_src, src.x, src.y, width, height,
++                               *(DWORD *)&src_blend, 0 );
++        NtGdiSelectBitmap( hdc_mem, old );
++    }
++    if (hdc_mem) NtGdiDeleteObjectApp( hdc_mem );
++    NtUserReleaseDC( hwnd, hdc );
++
++    if (ret && (win = get_win_ptr( hwnd )) && win != WND_DESKTOP && win != WND_OTHER_PROCESS)
++    {
++        old = win->layered_bitmap;
++        win->layered_bitmap = bitmap;
++        bitmap = old;
++        release_win_ptr( win );
++    }
++    if (bitmap) NtGdiDeleteObjectApp( bitmap );
++    if (ret) paint_layered_child_window( hwnd );
++    return ret;
++}
++
+ /*****************************************************************************
+  *           UpdateLayeredWindow (win32u.@)
+  */
+@@ -2778,6 +2885,20 @@
+ 
+     TRACE( "window %p new_rects %s\n", hwnd, debugstr_window_rects( &new_rects ) );
+ 
++    if ((get_window_long( hwnd, GWL_STYLE ) & (WS_CHILD | WS_POPUP)) == WS_CHILD &&
++        NtUserGetAncestor( hwnd, GA_PARENT ) != get_desktop_window())
++    {
++        /* no messages are sent here, the application may destroy hdc_src from its message handlers */
++        struct window_rects old_rects;
++        get_window_rects( hwnd, COORDS_PARENT, &old_rects, get_thread_dpi() );
++        surface = get_window_surface( hwnd, swp_flags, FALSE, &new_rects, &surface_rect );
++        apply_window_pos( hwnd, 0, swp_flags, surface, &new_rects, NULL );
++        if (surface) window_surface_release( surface );
++        if (!EqualRect( &old_rects.window, &new_rects.window )) refresh_client_surfaces( NtUserGetAncestor( hwnd, GA_ROOT ) );
++        if (!hdc_src || NtUserWindowFromDC( hdc_src ) == hwnd) return TRUE;
++        return update_layered_child_window( hwnd, &new_rects, hdc_src, pts_src, blend, flags );
++    }
++
+     surface = get_window_surface( hwnd, swp_flags, TRUE, &new_rects, &surface_rect );
+     apply_window_pos( hwnd, 0, swp_flags, surface, &new_rects, NULL );
+     if (!surface) return FALSE;
+@@ -5144,6 +5265,8 @@
+         {
+             HWND parent = NtUserGetAncestor(hwnd, GA_PARENT);
+             if (parent == get_desktop_window()) parent = 0;
++            /* don't move the focus to a window which isn't visible, it may be on its way to be destroyed */
++            if (parent && !is_window_visible( parent )) parent = 0;
+             NtUserSetFocus(parent);
+         }
+         goto done;
+@@ -5544,6 +5667,8 @@
+     free_dce( win->dce, hwnd, &drawables );
+     win->dce = NULL;
+     NtUserDestroyCursor( win->hIconSmall2, 0 );
++    if (win->layered_bitmap) NtGdiDeleteObjectApp( win->layered_bitmap );
++    win->layered_bitmap = 0;
+     surface = win->surface;
+     win->surface = NULL;
+     list_move_tail( &swapchains, &win->opengl_swapchains );
+--- a/dlls/winex11.drv/bitblt.c
++++ b/dlls/winex11.drv/bitblt.c
+@@ -1309,6 +1309,77 @@
+     return ERROR_BAD_FORMAT;
+ }
+ 
++/* the windows can disappear at any time */
++static int composited_windows_handler( Display *dpy, XErrorEvent *event, void *arg )
++{
++    return 1;
++}
++
++/***********************************************************************
++ *           add_composited_windows
++ *
++ * With a compositing manager the root window doesn't contain the other windows, and it is black with Xwayland.
++ * Add the contents of the top-level windows, to make copies of the screen look like expected.
++ */
++static void add_composited_windows( XImage *image, const RECT *rect )
++{
++    Window root, parent, *children = NULL;
++    unsigned int i, count = 0;
++
++    if (image->bits_per_pixel != 32) return;
++    if (!XQueryTree( gdi_display, root_window, &root, &parent, &children, &count )) return;
++
++    for (i = 0; i < count; i++)
++    {
++        XWindowAttributes attr;
++        XImage *win_image = NULL;
++        RECT win_rect;
++        int x, y;
++
++        X11DRV_expect_error( gdi_display, composited_windows_handler, NULL );
++        if (XGetWindowAttributes( gdi_display, children[i], &attr ) &&
++            attr.map_state == IsViewable && attr.class == InputOutput && attr.depth >= 24)
++        {
++            attr.x += attr.border_width;
++            attr.y += attr.border_width;
++            SetRect( &win_rect, attr.x, attr.y, attr.x + attr.width, attr.y + attr.height );
++            if (intersect_rect( &win_rect, &win_rect, rect ))
++                win_image = XGetImage( gdi_display, children[i], win_rect.left - attr.x, win_rect.top - attr.y,
++                                       win_rect.right - win_rect.left, win_rect.bottom - win_rect.top,
++                                       AllPlanes, ZPixmap );
++        }
++        if (X11DRV_check_error()) WARN( "failed to get the contents of window %lx\n", children[i] );
++        if (!win_image) continue;
++
++        TRACE( "adding window %lx %s depth %u\n", children[i], wine_dbgstr_rect( &win_rect ), attr.depth );
++
++        if (win_image->bits_per_pixel == 32)
++        {
++            for (y = 0; y < win_image->height; y++)
++            {
++                const DWORD *src = (const DWORD *)(win_image->data + y * win_image->bytes_per_line);
++                DWORD *dst = (DWORD *)(image->data + (win_rect.top - rect->top + y) * image->bytes_per_line) +
++                             win_rect.left - rect->left;
++
++                for (x = 0; x < win_image->width; x++)
++                {
++                    UINT alpha = attr.depth == 32 ? 255 - (src[x] >> 24) : 0, shift, value, pixel = 0;
++
++                    if (!alpha) pixel = src[x] & 0xffffff;
++                    else for (shift = 0; shift < 24; shift += 8)
++                    {
++                        value = ((src[x] >> shift) & 0xff) + (((dst[x] >> shift) & 0xff) * alpha + 127) / 255;
++                        pixel |= min( value, 0xff ) << shift;
++                    }
++                    dst[x] = pixel;
++                }
++            }
++        }
++        XDestroyImage( win_image );
++    }
++    if (children) XFree( children );
++}
++
+ /***********************************************************************
+  *           X11DRV_GetImage
+  */
+@@ -1387,6 +1458,15 @@
+ 
+     if (!image) return ERROR_OUTOFMEMORY;
+ 
++    if (physdev->drawable == root_window && root_window == DefaultRootWindow( gdi_display ))
++    {
++        RECT rect;
++
++        SetRect( &rect, physdev->dc_rect.left + x, physdev->dc_rect.top + y,
++                 physdev->dc_rect.left + x + width, physdev->dc_rect.top + y + height );
++        add_composited_windows( image, &rect );
++    }
++
+     info->bmiHeader.biWidth     = width;
+     info->bmiHeader.biHeight    = -height;
+     info->bmiHeader.biSizeImage = height * image->bytes_per_line;
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -507,6 +507,9 @@
+ static unsigned long get_mwm_decorations( struct x11drv_win_data *data, DWORD style, DWORD ex_style )
+ {
+     if (EqualRect( &data->rects.window, &data->rects.visible )) return 0;
++    /* the window draws its own caption, there's no room for the WM decorations */
++    if ((style & WS_MAXIMIZE) && (style & WS_CAPTION) == WS_CAPTION &&
++        data->rects.client.top - data->rects.window.top < NtUserGetSystemMetrics( SM_CYCAPTION )) return 0;
+     return get_mwm_decorations_for_style( style, ex_style );
+ }
+ 
+@@ -2590,7 +2593,7 @@
+     detach_client_window( data, client_window );
+     destroy_whole_window( data, FALSE );
+     data->vis = *vis;
+-    create_whole_window( data );
++    if (NtUserGetAncestor( data->hwnd, GA_PARENT ) == NtUserGetDesktopWindow()) create_whole_window( data );
+     /* attach the client back to the re-created whole_window */
+     attach_client_window( data, client_window );
+ }

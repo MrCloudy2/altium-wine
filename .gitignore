@@ -1,0 +1,20 @@
+# Allowlist: this folder also holds the Wine prefix with Altium, installers, logs and builds.
+# Never commit those. Everything is ignored unless it is listed here.
+/*
+!/.gitignore
+!/README.md
+!/altium.sh
+!/env.sh
+!/notes/
+!/patches/
+!/tests/
+!/tools/
+/notes/shots/
+/tools/*-orig/
+/tools/startfix/orig/
+/tools/startfix/prev/
+*.exe
+*.dll
+*.so
+*.log
+__pycache__/
