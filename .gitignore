@@ -3,6 +3,8 @@
 /*
 !/.gitignore
 !/README.md
+!/LICENSE
+!/setup.sh
 !/altium.sh
 !/env.sh
 !/notes/

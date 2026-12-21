@@ -1,29 +1,21 @@
-# start.exe stub: rebuild, install, rollback (not done yet)
+# start.exe stub: rebuild, install, rollback
 
-`start.cs` was changed on 2026-12-12 (title parsing; see header comment).
-The installed binaries were **not** rebuilt or replaced. As of that date these
-three files are identical (sha256 517d3f24…cfa) and contain the OLD parser:
-
-- `tools/startfix/start.exe`
-- `prefix/drive_c/windows/system32/start.exe`
-- `prefix/drive_c/windows/syswow64/start.exe`
-
-The sign-in flow (`cmd /c start <url>`, no title) behaves the same with old and
-new parser, so a rebuild is optional. It matters only for callers that pass
-a title (`start "" <url>`, `start "Title" "C:\path\app.exe"`).
+`setup.sh` compiles `start.cs` in the new prefix and installs it. Checked there on 2026-12-21: 900-character URLs
+reach the browser, with and without a title argument. The steps below are only for replacing the stub in a prefix
+that was set up by hand.
 
 ## 0. Test first (no Wine)
     tests/startfix/run.sh        # builds start.cs natively with ~/.dotnet, LangVersion 5
 
 ## 1. Rebuild (uses Wine; close Altium first)
-    cd ~/Documents/altium-wine && source env.sh
+    cd ~/altium-wine && source env.sh
     wine 'C:\windows\Microsoft.NET\Framework\v4.0.30319\csc.exe' /nologo \
-        /out:'Z:\home\USER\Documents\altium-wine\tools\startfix\start.new.exe' \
-        'Z:\home\USER\Documents\altium-wine\tools\startfix\start.cs'
+        /out:'Z:\home\USER\altium-wine\tools\startfix\start.new.exe' \
+        'Z:\home\USER\altium-wine\tools\startfix\start.cs'
     file tools/startfix/start.new.exe   # expect: PE32 ... Mono/.Net assembly
 
 ## 2. Install
-    cd ~/Documents/altium-wine
+    cd ~/altium-wine
     mkdir -p tools/startfix/prev
     cp -p prefix/drive_c/windows/system32/start.exe tools/startfix/prev/start.system32.exe
     cp -p prefix/drive_c/windows/syswow64/start.exe tools/startfix/prev/start.syswow64.exe

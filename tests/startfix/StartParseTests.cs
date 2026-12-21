@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 // Parser tests for tools/startfix/start.cs. Calls StartFix.Parse only; never
 // launches anything. Kept to C# 5 like start.cs (prefix .NET 4.8 csc).
 // Command lines are written as start.exe receives them. Wine's cmd builtin

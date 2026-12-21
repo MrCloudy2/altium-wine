@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
 """Print exception code/address/module from a Windows minidump."""
 import struct, sys
 def rd(f, off, fmt):

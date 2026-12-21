@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # source this: sets up the Altium Wine prefix environment
 # Uses the private Wine runtime in ./wine-runtime (copy of system wine-staging
 # 11.23 with a patched user32.dll — see notes/). Never mix it with the system
@@ -10,7 +11,9 @@
 # otherwise -all.
 
 __altium_wine_env() {
-    local rt="${ALTIUM_WINE_HOME:-$HOME/Documents/altium-wine}/wine-runtime/bin" b
+    # This file's own folder, in bash or zsh, unless ALTIUM_WINE_HOME is set.
+    local home="${ALTIUM_WINE_HOME:-$(dirname "$(readlink -f "${BASH_SOURCE[0]:-${(%):-%x}}")")}"
+    local rt="$home/wine-runtime/bin" b
     for b in wine wineserver; do
         if [ ! -f "$rt/$b" ] || [ ! -x "$rt/$b" ]; then
             echo "altium-wine: private $b missing or not executable: $rt/$b" >&2
@@ -25,7 +28,7 @@ __altium_wine_env() {
     export PATH
     export WINE="$rt/wine"
     export WINESERVER="$rt/wineserver"
-    export WINEPREFIX="${ALTIUM_WINE_HOME:-$HOME/Documents/altium-wine}/prefix"
+    export WINEPREFIX="$home/prefix"
     export WINEARCH=win64
     export WINEDEBUG="${WINEDEBUG:--all}"
 }

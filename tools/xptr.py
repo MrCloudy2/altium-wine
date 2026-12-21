@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
 import ctypes as C
 x=C.cdll.LoadLibrary("libX11.so.6"); x.XOpenDisplay.restype=C.c_void_p; x.XOpenDisplay.argtypes=[C.c_char_p]
 d=x.XOpenDisplay(b":0"); x.XDefaultRootWindow.restype=C.c_ulong; x.XDefaultRootWindow.argtypes=[C.c_void_p]

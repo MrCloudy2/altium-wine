@@ -1,8 +1,10 @@
 #!/bin/bash
-# Launch Altium Designer from the Wine prefix in ~/Documents/altium-wine.
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Launch Altium Designer from the Wine prefix in this folder (or in $ALTIUM_WINE_HOME).
 # Logs go to logs/run-<timestamp>.log.
 set -e
-W="${ALTIUM_WINE_HOME:-$HOME/Documents/altium-wine}"
+export ALTIUM_WINE_HOME="${ALTIUM_WINE_HOME:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")}"
+W="$ALTIUM_WINE_HOME"
 
 # Launcher default: log errors. Set before env.sh, whose own default is -all;
 # an explicit WINEDEBUG from the caller wins over both.

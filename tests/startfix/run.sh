@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # Build and run the start.cs parser tests natively with a .NET SDK (no Wine).
 # Builds in a temp dir; the installed start.exe is not touched.
 set -eu

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 // Input injection inside the Wine prefix (virtual desktop coords), for testing.
 // Usage (via wine):
 //   winput move X Y | click X Y [left|right|double] | drag X1 Y1 X2 Y2

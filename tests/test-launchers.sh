@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # Fake-runtime tests for env.sh, altium.sh and tools/winput.sh.
 # Never runs real Wine: copies the scripts into a temporary $HOME with stub
 # wine/wineserver executables (private runtime and a "system" decoy on PATH).

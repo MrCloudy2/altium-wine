@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 // Minimal replacement for Wine's start.exe, for the Altium prefix only.
 //
 // Why: Wine 11.23's builtin start.exe has a stack buffer overflow when its

@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # Isolated GPU-accelerated X display (:7) for UI automation: headless KWin +
 # rootful Xwayland. XTest input (xwin.py) works here and never touches the
 # user's pointer. Usage: testdisplay.sh start|stop   then DISPLAY=:7 ./altium.sh
