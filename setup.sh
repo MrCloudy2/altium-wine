@@ -15,6 +15,8 @@ RUNTIME_URL="https://github.com/MrCloudy2/altium-wine/releases/download/runtime-
 RUNTIME_SHA=59701136a4f8a37d1a208a844682951d8e356812f36c7cb5f49ec8c3c3ac249f
 DXVK_URL=https://github.com/doitsujin/dxvk/releases/download/v3.2/dxvk-3.2.tar.gz
 DXVK_SHA=17449ed21602377971289eb2984750699825ac1bac3bbfa2426b2bba0f355692
+WINETRICKS_URL=https://raw.githubusercontent.com/Winetricks/winetricks/20260125/src/winetricks
+WINETRICKS_SHA=431f82fc74000e6c864409f1d8fb495d696c03928808e3e8acffc45179312a7b
 
 PREFIX="$HERE/prefix"; DONE="$PREFIX/.altium-setup"; LOG="$HERE/logs/setup-$(date +%Y%m%d-%H%M%S).log"
 X2="$PREFIX/drive_c/Program Files/Altium/AD26/X2.EXE"
@@ -51,6 +53,11 @@ report() {
     echo "ntsync: $([ -e /dev/ntsync ] && echo yes || echo no)"
     if command -v pacman >/dev/null; then
         pacman -Q mesa vulkan-radeon vulkan-intel nvidia-utils vulkan-icd-loader winetricks 2>/dev/null | sed 's/^/package: /' || true
+    fi
+    if command -v rpm >/dev/null && ! command -v pacman >/dev/null; then
+        rpm -q --qf 'package: %{NAME} %{VERSION}-%{RELEASE}.%{ARCH}\n' mesa-vulkan-drivers vulkan-loader akmod-nvidia \
+            xorg-x11-server-Xwayland glibc winetricks 2>/dev/null | grep '^package: ' || true
+        echo "selinux: $(getenforce 2>/dev/null || echo unknown)"
     fi
     if command -v vulkaninfo >/dev/null; then
         vulkaninfo --summary 2>/dev/null | grep -E 'deviceName|driverInfo|apiVersion' | sed 's/^[ \t]*/vulkan: /' || true
@@ -101,13 +108,35 @@ if command -v pacman >/dev/null; then
         say "Missing packages: ${missing[*]}"
         sudo pacman -S --needed "${missing[@]}" || die "install these packages, then run this script again"
     fi
+elif command -v dnf >/dev/null && command -v rpm >/dev/null; then
+    # No winetricks here: Fedora's package pulls in a complete second Wine. It is downloaded below instead.
+    # mesa-vulkan-drivers covers AMD, Intel and nouveau.
+    pkgs=(alsa-lib cabextract curl desktop-file-utils fontconfig freetype gnutls libX11 libXcomposite libXcursor libXext
+          libXfixes libXi libXinerama libXrandr libXrender libXxf86vm libglvnd-egl libglvnd-glx libwayland-client
+          libxkbcommon mesa-dri-drivers mesa-vulkan-drivers ntsync-autoload pulseaudio-libs tar unzip vulkan-loader xdg-utils zstd)
+    missing=(); for p in "${pkgs[@]}"; do rpm -q --whatprovides "$p" >/dev/null 2>&1 || missing+=("$p"); done
+    if [ ${#missing[@]} -gt 0 ]; then
+        say "Missing packages: ${missing[*]}"
+        if [ -e /run/ostree-booted ]; then   # Silverblue, Kinoite, Bazzite: read-only system
+            die "run: rpm-ostree install ${missing[*]}   then restart the computer and run this script again"
+        fi
+        sudo dnf install "${missing[@]}" || die "install these packages, then run this script again"
+    fi
+    if has_gpu 0x10de && [ ! -e /proc/driver/nvidia/version ]; then
+        warn "NVIDIA card without NVIDIA's driver; install akmod-nvidia from RPM Fusion for usable speed"
+    fi
 else
-    warn "not an Arch-based system: install the Wine dependencies and a Vulkan driver yourself"
+    warn "neither Arch nor Fedora: install the Wine dependencies and a Vulkan driver yourself"
 fi
-for c in winetricks cabextract unzip curl zstd xdg-open; do command -v "$c" >/dev/null || die "missing command: $c"; done
+for c in cabextract unzip curl zstd xdg-open; do command -v "$c" >/dev/null || die "missing command: $c"; done
 
 mkdir -p "$HERE/logs" "$HERE/downloads"
 echo "Log: $LOG"
+if ! command -v winetricks >/dev/null; then
+    mkdir -p "$HERE/downloads/bin"
+    fetch "$WINETRICKS_URL" "$WINETRICKS_SHA" "$HERE/downloads/bin/winetricks"
+    chmod +x "$HERE/downloads/bin/winetricks"; PATH="$HERE/downloads/bin:$PATH"
+fi
 
 # ---- patched Wine -----------------------------------------------------------
 if [ ! -x "$HERE/wine-runtime/bin/wine" ]; then

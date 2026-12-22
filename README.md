@@ -10,7 +10,7 @@ schematic, PCB in 2D and 3D, xSignals, rules, DRC, layer stack and ActiveBOM.
 This repository contains **no Altium or Microsoft software**. You need your own Altium installer, account and
 licence. Not affiliated with or endorsed by Altium. Altium is a trademark of its owner.
 
-## Quick start (Arch-based systems)
+## Quick start (Arch-based systems and Fedora)
 1. Download the Altium Designer installer from altium.com and leave it in your `Downloads` folder.
 2. Run:
    ```sh
@@ -87,6 +87,30 @@ rm -rf ~/altium-wine ~/.local/share/applications/altium-wine.desktop
 ```
 This also deletes the Altium installation inside it. Move any projects you saved in that folder first.
 
+## Testing on Fedora
+Tested so far: Fedora 45 in a container, up to the Altium installer. Altium itself has not been run on a real Fedora
+desktop yet, so your report helps. You need about 15 GB of free space and an Altium account with a licence.
+
+**1. Update, then restart if the kernel or Mesa was updated**
+```sh
+sudo dnf upgrade --refresh
+sudo dnf install git vulkan-tools
+```
+AMD and Intel cards need nothing else. For NVIDIA, install the driver from
+[RPM Fusion](https://rpmfusion.org/Howto/NVIDIA) first.
+
+**2. Install.** Put the Altium installer in `Downloads`, then:
+```sh
+git clone https://github.com/MrCloudy2/altium-wine ~/altium-wine
+cd ~/altium-wine
+./setup.sh
+```
+Answer `y` when `dnf` asks to install the missing packages. Fedora's own Wine is not needed and not installed.
+On Silverblue, Kinoite or Bazzite the script prints an `rpm-ostree` command to run first.
+
+**3.** Continue with steps 3 (the notes) to 6 of the Arch section above: they are the same on Fedora, also updating
+and removing. If something is blocked by SELinux, add the output of `sudo ausearch -m avc -ts recent` to your report.
+
 ## What the setup does
 - Downloads the patched Wine from this repository's [releases](https://github.com/MrCloudy2/altium-wine/releases)
   and checks its SHA-256. It is separate from any Wine you have installed; do not mix the two.
@@ -95,7 +119,7 @@ This also deletes the Altium installation inside it. Move any projects you saved
 - Gives the Home page (WebView2) Wine's own Direct3D, while Altium itself uses DXVK.
 - Runs the Altium installer in a virtual desktop, because its sign-in window does not draw without one.
 
-Other distributions: install the dependencies of Wine, `winetricks`, `cabextract`, `unzip`, `zstd` and a Vulkan
+Other distributions: install the dependencies of Wine, `cabextract`, `unzip`, `zstd` and a Vulkan
 driver yourself, then run the same script. This is untested.
 
 ## What the patches fix
@@ -109,6 +133,7 @@ driver yourself, then run the same script. This is untested.
 Causes and measurements: [notes/2026-12-21-rendering-and-fps.md](notes/2026-12-21-rendering-and-fps.md).
 
 ## Known limits
+- Fedora: tested in a container only, not on a desktop.
 - Not tested: Intel GPUs, several monitors, output jobs.
 - Routing in 2D can lag on boards with large polygons. Hiding the polygons helps.
 - The heads-up display has an opaque background.
