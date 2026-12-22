@@ -4,7 +4,8 @@ A setup script and Wine patches that make **Altium Designer 26.12** usable on Li
 schematic, PCB in 2D and 3D, xSignals, rules, DRC, layer stack and ActiveBOM.
 
 > **Experimental.** Developed on one machine (CachyOS, KDE Wayland, RTX 3060) and tested on a virtual display.
-> **AMD graphics have not been tested yet.** Work on copies of your projects.
+> First AMD test (Arch Linux, RX 9070, Mesa 26.3): installs and runs, PCB editing in 2D and 3D works.
+> Work on copies of your projects.
 
 This repository contains **no Altium or Microsoft software**. You need your own Altium installer, account and
 licence. Not affiliated with or endorsed by Altium. Altium is a trademark of its owner.
@@ -71,6 +72,14 @@ and the output of:
 For a crash or a graphics fault, add a screenshot and the newest file in `logs/`. Issues are public, so remove
 personal paths and names from the log, and do not attach Altium files, licence files or your projects.
 
+**Update to the newest fixes.** Close Altium, then:
+```sh
+cd ~/altium-wine
+git pull
+./setup.sh
+```
+This only applies what is new. Altium, your licence and your projects stay as they are.
+
 **Remove everything**
 ```sh
 cd ~/altium-wine && ./wine-runtime/bin/wineserver -k; cd ~
@@ -100,7 +109,8 @@ driver yourself, then run the same script. This is untested.
 Causes and measurements: [notes/2026-12-21-rendering-and-fps.md](notes/2026-12-21-rendering-and-fps.md).
 
 ## Known limits
-- Not tested: AMD and Intel GPUs, several monitors, output jobs.
+- Not tested: Intel GPUs, several monitors, output jobs.
+- Routing in 2D can lag on boards with large polygons. Hiding the polygons helps.
 - The heads-up display has an opaque background.
 - After clicking inside the Home page, Escape does not close an open menu. A click elsewhere in Altium does.
 

@@ -168,6 +168,16 @@ if ! step_done config; then
     mark config
 fi
 
+if ! step_done ui-fixes; then
+    say "Applying display fixes"
+    # Altium's WPF dialogs want Segoe UI. Without it, single characters come from a Chinese font ("Don't Save").
+    reg_add 'HKCU\Software\Wine\Fonts\Replacements' /v 'Segoe UI' /d Arial
+    # WPF menus drawn through Direct3D 9 come out black; schematic and PCB views do not use WPF.
+    reg_add 'HKCU\Software\Microsoft\Avalon.Graphics' /v DisableHWAcceleration /t REG_DWORD /d 1
+    quiet wineserver -w
+    mark ui-fixes
+fi
+
 # ---- Altium -----------------------------------------------------------------
 # The installer's sign-in window only draws inside a virtual desktop. Altium itself must run without one.
 vdesk_off() { wine reg delete 'HKCU\Software\Wine\Explorer' /v Desktop /f >>"$LOG" 2>&1 || true; }
