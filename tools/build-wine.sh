@@ -69,7 +69,7 @@ fetch() { # sha256 name
 quiet() { local log="$B/$1.log"; shift; "$@" >"$log" 2>&1 || { tail -25 "$log" >&2; die "this step failed; full log: $log"; }; }
 
 # The source is unpacked again only when the patches have changed.
-key="$(cat "$W"/patches/000*.patch | sha256sum | cut -d' ' -f1)"
+key="$(cat "$W"/patches/00*.patch | sha256sum | cut -d' ' -f1)"
 if [ "$(cat "$B/patched" 2>/dev/null)" != "$key" ]; then
     say "Getting the source (56 MB)"
     fetch "$WINE_SHA" "wine-$V.tar.xz"; fetch "$STAGING_SHA" "wine-staging-$V.tar.gz"
@@ -78,7 +78,7 @@ if [ "$(cat "$B/patched" 2>/dev/null)" != "$key" ]; then
     tar -xf "$DL/wine-staging-$V.tar.gz" -C "$B/staging" --strip-components=1
     say "Applying wine-staging and the Altium patches"
     quiet staging python3 "$B/staging/staging/patchinstall.py" DESTDIR="$B/src" --all
-    for p in "$W"/patches/000*.patch; do quiet "patch-$(basename "$p" .patch)" patch -d "$B/src" -p1 -N -i "$p"; done
+    for p in "$W"/patches/00*.patch; do quiet "patch-$(basename "$p" .patch)" patch -d "$B/src" -p1 -N -i "$p"; done
     echo "$key" >"$B/patched"
 fi
 if [ ! -f "$B/obj/Makefile" ]; then
@@ -104,6 +104,7 @@ cp -a "$B/usr/bin" "$R.new/"; cp -a "$B/usr/lib/wine" "$R.new/lib/"; cp -a "$B/u
 find "$R.new/lib/wine" -name '*.a' -delete
 find "$R.new/bin" "$R.new/lib/wine" -type f \( -name '*.so' -o -name wineserver -o -name wine -o -name '*.dll' -o -name '*.exe' -o -name '*.drv' \) \
     -exec llvm-strip --strip-debug {} + 2>/dev/null || true
+gcc -O2 -s -o "$R.new/bin/vkcheck" "$W/tools/vkcheck.c" -ldl    # finds graphics cards that are too old for DXVK
 # Same date as in the released runtime: Wine updates the whole prefix whenever this date changes.
 touch -d @1795881196 "$R.new/share/wine/wine.inf"
 if [ -d "$R" ]; then rm -rf "$R.previous"; mv "$R" "$R.previous"; echo "The old one is kept in wine-runtime.previous"; fi

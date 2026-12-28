@@ -231,8 +231,8 @@ static class AltBench
                 polls++;
                 if (g.Changed() > Threshold) { last = Now; if (firstChange < 0) firstChange = last; }
                 else if (last > 0 && Now - last > QuietMs)
-                {   // "draw": the middle of the window must differ from the picture before, "Loading..." is not enough
-                    if (!drawn && !(drawn = mid.ChangedFromFirst() > 0.01)) { Thread.Sleep(20); continue; }
+                {   // "draw": the middle of the window must differ from the picture before, "Loading..." or a tooltip is not enough
+                    if (!drawn && !(drawn = mid.ChangedFromFirst() > 0.03)) { Thread.Sleep(20); continue; }
                     if (Responds(50) && Idle()) break;
                 }
                 else if (last < 0 && Now - t0 > (draw ? timeoutMs : Math.Min(timeoutMs, 15000)) && Idle()) break;

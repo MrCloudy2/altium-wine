@@ -1,0 +1,1551 @@
+d2d1: draw solid shapes and text in batches, cache glyphs and glyph runs
+
+A large schematic needs about 14,000 draws per picture, each with its own constant buffers and state. Lines, rectangles
+and text in a solid colour are now transformed on the processor, collected and drawn together. Glyphs come from an atlas.
+Everything else, and devices where the batch shaders cannot be created, uses the previous path.
+
+--- a/dlls/d2d1/bitmap.c	2026-12-28 19:41:23.024831997 +0100
++++ b/dlls/d2d1/bitmap.c	2026-12-28 19:41:23.025280064 +0100
+@@ -171,6 +171,11 @@
+         box.back = 1;
+     }
+ 
++    if (src_bitmap->batch_context)
++        d2d_device_context_flush_batch(src_bitmap->batch_context);
++    if (dst_bitmap->batch_context)
++        d2d_device_context_flush_batch(dst_bitmap->batch_context);
++
+     ID3D11Resource_GetDevice(dst_bitmap->resource, &device);
+     ID3D11Device_GetImmediateContext(device, &context);
+     ID3D11DeviceContext_CopySubresourceRegion(context, dst_bitmap->resource, 0,
+@@ -238,6 +243,9 @@
+         box.back = 1;
+     }
+ 
++    if (bitmap->batch_context)
++        d2d_device_context_flush_batch(bitmap->batch_context);
++
+     ID3D11Resource_GetDevice(bitmap->resource, &device);
+     ID3D11Device_GetImmediateContext(device, &context);
+     ID3D11DeviceContext_UpdateSubresource(context, bitmap->resource, 0, dst_rect ? &box : NULL, src_data, pitch, 0);
+--- a/dlls/d2d1/d2d1_private.h	2026-12-28 19:41:23.025880581 +0100
++++ b/dlls/d2d1/d2d1_private.h	2026-12-28 19:41:23.026330568 +0100
+@@ -180,10 +180,51 @@
+ /* Rendered glyph runs, most recently used first. */
+ struct d2d_glyph_run_cache
+ {
+-    struct list buckets[256];
++    struct list buckets[2048];
+     struct list mru;
+     unsigned int count;
+     size_t size;
++    BYTE *key;              /* The key of the last lookup. */
++    size_t key_size;
++};
++
++/* A vertex of the draws that are collected between BeginDraw() and EndDraw(). */
++struct d2d_batch_vertex
++{
++    D2D1_POINT_2F position;     /* In pixels. */
++    D2D1_POINT_2F texcoord;
++    UINT16 colour[4];
++    INT16 side[2];
++    UINT16 stroke_transform[4];
++    UINT32 type;
++};
++
++struct d2d_batch
++{
++    struct d2d_batch_vertex *vertices;
++    size_t vertices_size;
++    size_t vertex_count;
++    UINT16 *indices;
++    size_t indices_size;
++    size_t index_count;
++    D3D11_RECT scissor_rect;
++
++    ID3D11VertexShader *vs;
++    ID3D11PixelShader *ps;
++    ID3D11InputLayout *il;
++    ID3D11Buffer *cb;
++    struct d2d_stream_buffer vb, ib;
++};
++
++/* Coverage of the glyph runs that are used by the batched draws. */
++struct d2d_glyph_atlas
++{
++    ID3D11Texture2D *texture;
++    ID3D11ShaderResourceView *srv;
++    BYTE *data;
++    unsigned int x, y, row_height;
++    unsigned int generation;
++    RECT dirty;
+ };
+ 
+ struct d2d_device_context
+@@ -242,7 +283,11 @@
+ 
+     struct d2d_indexed_objects vertex_buffers;
+     struct d2d_glyph_run_cache glyph_run_cache;
++    /* Single glyphs, that runs are composed from. */
++    struct d2d_glyph_run_cache glyph_cache;
+     struct d2d_stream_buffer stream_vb, stream_ib;
++    struct d2d_batch batch;
++    struct d2d_glyph_atlas glyph_atlas;
+ };
+ 
+ HRESULT d2d_d3d_create_render_target(struct d2d_device *device, IDXGISurface *surface, IUnknown *outer_unknown,
+@@ -471,8 +516,12 @@
+     float dpi_x;
+     float dpi_y;
+     D2D1_BITMAP_OPTIONS options;
++    /* The context that has draws to this bitmap which have not been submitted yet. */
++    struct d2d_device_context *batch_context;
+ };
+ 
++void d2d_device_context_flush_batch(struct d2d_device_context *context);
++
+ HRESULT d2d_bitmap_create(struct d2d_device_context *context, D2D1_SIZE_U size, const void *src_data,
+         UINT32 pitch, const D2D1_BITMAP_PROPERTIES1 *desc, struct d2d_bitmap **bitmap);
+ HRESULT d2d_bitmap_create_shared(struct d2d_device_context *context, REFIID iid, void *data,
+@@ -704,6 +753,8 @@
+ 
+     ID3D10Blob *precompiled_shape_vs[D2D_SHAPE_TYPE_COUNT];
+     ID3D10Blob *precompiled_shape_ps;
++    ID3D10Blob *precompiled_batch_vs;
++    ID3D10Blob *precompiled_batch_ps;
+ 
+     struct d2d_indexed_objects shaders;
+ };
+--- a/dlls/d2d1/device.c	2026-12-28 19:41:23.023669593 +0100
++++ b/dlls/d2d1/device.c	2026-12-28 19:41:23.024218466 +0100
+@@ -180,6 +180,27 @@
+         LeaveCriticalSection(context->cs);
+ }
+ 
++static void d2d_device_context_get_scissor_rect(const struct d2d_device_context *context, D3D11_RECT *scissor_rect)
++{
++    if (context->clip_stack.count)
++    {
++        const D2D1_RECT_F *clip_rect;
++
++        clip_rect = &context->clip_stack.stack[context->clip_stack.count - 1];
++        scissor_rect->left = ceilf(clip_rect->left - 0.5f);
++        scissor_rect->top = ceilf(clip_rect->top - 0.5f);
++        scissor_rect->right = ceilf(clip_rect->right - 0.5f);
++        scissor_rect->bottom = ceilf(clip_rect->bottom - 0.5f);
++    }
++    else
++    {
++        scissor_rect->left = 0;
++        scissor_rect->top = 0;
++        scissor_rect->right = context->pixel_size.width;
++        scissor_rect->bottom = context->pixel_size.height;
++    }
++}
++
+ static void d2d_device_context_draw(struct d2d_device_context *render_target, enum d2d_shape_type shape_type,
+         ID3D11Buffer *ib, unsigned int ib_offset, unsigned int index_count, ID3D11Buffer *vb, unsigned int vb_offset,
+         unsigned int vb_stride, struct d2d_brush *brush, struct d2d_brush *opacity_brush)
+@@ -192,6 +213,8 @@
+     D3D11_RECT scissor_rect;
+     D3D11_VIEWPORT vp;
+ 
++    d2d_device_context_flush_batch(render_target);
++
+     vp.TopLeftX = 0;
+     vp.TopLeftY = 0;
+     vp.Width = render_target->pixel_size.width;
+@@ -217,23 +240,7 @@
+     ID3D11DeviceContext1_PSSetConstantBuffers(context, 0, 1, &ps_cb);
+     ID3D11DeviceContext1_PSSetShader(context, render_target->ps, NULL, 0);
+     ID3D11DeviceContext1_RSSetViewports(context, 1, &vp);
+-    if (render_target->clip_stack.count)
+-    {
+-        const D2D1_RECT_F *clip_rect;
+-
+-        clip_rect = &render_target->clip_stack.stack[render_target->clip_stack.count - 1];
+-        scissor_rect.left = ceilf(clip_rect->left - 0.5f);
+-        scissor_rect.top = ceilf(clip_rect->top - 0.5f);
+-        scissor_rect.right = ceilf(clip_rect->right - 0.5f);
+-        scissor_rect.bottom = ceilf(clip_rect->bottom - 0.5f);
+-    }
+-    else
+-    {
+-        scissor_rect.left = 0.0f;
+-        scissor_rect.top = 0.0f;
+-        scissor_rect.right = render_target->pixel_size.width;
+-        scissor_rect.bottom = render_target->pixel_size.height;
+-    }
++    d2d_device_context_get_scissor_rect(render_target, &scissor_rect);
+     ID3D11DeviceContext1_RSSetScissorRects(context, 1, &scissor_rect);
+     ID3D11DeviceContext1_RSSetState(context, render_target->rs);
+     ID3D11DeviceContext1_OMSetRenderTargets(context, 1, &render_target->target.bitmap->rtv, NULL);
+@@ -274,6 +281,9 @@
+ }
+ 
+ static void d2d_glyph_run_cache_cleanup(struct d2d_glyph_run_cache *cache);
++static void d2d_batch_cleanup(struct d2d_device_context *context);
++static BOOL d2d_device_context_batch_fill_rectangle(struct d2d_device_context *context,
++        const D2D1_RECT_F *rect, const struct d2d_brush *brush);
+ static void d2d_glyph_run_cache_init(struct d2d_glyph_run_cache *cache);
+ 
+ static inline struct d2d_device_context *impl_from_IUnknown(IUnknown *iface)
+@@ -342,7 +352,9 @@
+         unsigned int i, j, k;
+ 
+         d2d_device_context_deactivate(context);
++        d2d_batch_cleanup(context);
+         d2d_glyph_run_cache_cleanup(&context->glyph_run_cache);
++        d2d_glyph_run_cache_cleanup(&context->glyph_cache);
+         if (context->stream_vb.buffer)
+             ID3D11Buffer_Release(context->stream_vb.buffer);
+         if (context->stream_ib.buffer)
+@@ -744,6 +756,9 @@
+         return;
+     }
+ 
++    if (d2d_device_context_batch_fill_rectangle(context, rect, unsafe_impl_from_ID2D1Brush(brush)))
++        return;
++
+     if (FAILED(hr = ID2D1Factory_CreateRectangleGeometry(context->factory, rect, &geometry)))
+     {
+         ERR("Failed to create geometry, hr %#lx.\n", hr);
+@@ -978,6 +993,627 @@
+     return hr;
+ }
+ 
++/* Draws with a solid colour are not submitted one by one. They are collected, with all transforms already applied, and
++ * drawn at once when anything else is drawn, the clip rectangle changes, or drawing ends. */
++
++#define D2D_GLYPH_ATLAS_SIZE 2048
++/* Keeps the vertices in the CPU cache until they are uploaded. */
++#define D2D_BATCH_MAX_VERTICES 8192
++#define D2D_BATCH_MAX_GEOMETRY_VERTICES 16384
++
++enum d2d_batch_vertex_type
++{
++    D2D_BATCH_PLAIN,
++    D2D_BATCH_GLYPHS,
++    D2D_BATCH_BEZIER,
++    D2D_BATCH_ARC,
++    D2D_BATCH_BEZIER_OUTLINE,
++    D2D_BATCH_ARC_OUTLINE,
++};
++
++static const D3D11_INPUT_ELEMENT_DESC batch_il_desc[] =
++{
++    {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
++    {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 8, D3D11_INPUT_PER_VERTEX_DATA, 0},
++    {"COLOR", 0, DXGI_FORMAT_R16G16B16A16_UNORM, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0},
++    {"SIDE", 0, DXGI_FORMAT_R16G16_SNORM, 0, 24, D3D11_INPUT_PER_VERTEX_DATA, 0},
++    {"STROKE_TRANSFORM", 0, DXGI_FORMAT_R16G16B16A16_FLOAT, 0, 28, D3D11_INPUT_PER_VERTEX_DATA, 0},
++    {"TYPE", 0, DXGI_FORMAT_R32_UINT, 0, 36, D3D11_INPUT_PER_VERTEX_DATA, 0},
++};
++
++static HRESULT d2d_batch_create_resources(struct d2d_device_context *context)
++{
++    struct d2d_glyph_atlas *atlas = &context->glyph_atlas;
++    struct d2d_batch *batch = &context->batch;
++    HRESULT hr;
++
++    if (!batch->il)
++    {
++        ID3D10Blob *vs = context->device->precompiled_batch_vs, *ps = context->device->precompiled_batch_ps;
++        D3D11_BUFFER_DESC buffer_desc = {0};
++
++        if (!batch->vs && FAILED(hr = ID3D11Device1_CreateVertexShader(context->d3d_device,
++                ID3D10Blob_GetBufferPointer(vs), ID3D10Blob_GetBufferSize(vs), NULL, &batch->vs)))
++            return hr;
++        if (!batch->ps && FAILED(hr = ID3D11Device1_CreatePixelShader(context->d3d_device,
++                ID3D10Blob_GetBufferPointer(ps), ID3D10Blob_GetBufferSize(ps), NULL, &batch->ps)))
++            return hr;
++
++        buffer_desc.ByteWidth = sizeof(struct d2d_vec4);
++        buffer_desc.Usage = D3D11_USAGE_DYNAMIC;
++        buffer_desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
++        buffer_desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
++        if (!batch->cb && FAILED(hr = ID3D11Device1_CreateBuffer(context->d3d_device, &buffer_desc, NULL, &batch->cb)))
++            return hr;
++
++        if (FAILED(hr = ID3D11Device1_CreateInputLayout(context->d3d_device, batch_il_desc, ARRAY_SIZE(batch_il_desc),
++                ID3D10Blob_GetBufferPointer(vs), ID3D10Blob_GetBufferSize(vs), &batch->il)))
++            return hr;
++    }
++
++    if (atlas->data && !atlas->srv)
++    {
++        D3D11_TEXTURE2D_DESC texture_desc = {0};
++
++        texture_desc.Width = D2D_GLYPH_ATLAS_SIZE;
++        texture_desc.Height = D2D_GLYPH_ATLAS_SIZE;
++        texture_desc.MipLevels = 1;
++        texture_desc.ArraySize = 1;
++        texture_desc.Format = DXGI_FORMAT_A8_UNORM;
++        texture_desc.SampleDesc.Count = 1;
++        texture_desc.Usage = D3D11_USAGE_DEFAULT;
++        texture_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
++        if (!atlas->texture && FAILED(hr = ID3D11Device1_CreateTexture2D(context->d3d_device,
++                &texture_desc, NULL, &atlas->texture)))
++            return hr;
++        if (FAILED(hr = ID3D11Device1_CreateShaderResourceView(context->d3d_device,
++                (ID3D11Resource *)atlas->texture, NULL, &atlas->srv)))
++            return hr;
++    }
++
++    return S_OK;
++}
++
++static void d2d_batch_cleanup(struct d2d_device_context *context)
++{
++    struct d2d_glyph_atlas *atlas = &context->glyph_atlas;
++    struct d2d_batch *batch = &context->batch;
++
++    if (batch->vertex_count && context->target.type == D2D_TARGET_BITMAP)
++        context->target.bitmap->batch_context = NULL;
++    if (batch->vs)
++        ID3D11VertexShader_Release(batch->vs);
++    if (batch->ps)
++        ID3D11PixelShader_Release(batch->ps);
++    if (batch->il)
++        ID3D11InputLayout_Release(batch->il);
++    if (batch->cb)
++        ID3D11Buffer_Release(batch->cb);
++    if (batch->vb.buffer)
++        ID3D11Buffer_Release(batch->vb.buffer);
++    if (batch->ib.buffer)
++        ID3D11Buffer_Release(batch->ib.buffer);
++    free(batch->vertices);
++    free(batch->indices);
++    if (atlas->srv)
++        ID3D11ShaderResourceView_Release(atlas->srv);
++    if (atlas->texture)
++        ID3D11Texture2D_Release(atlas->texture);
++    free(atlas->data);
++}
++
++void d2d_device_context_flush_batch(struct d2d_device_context *context)
++{
++    struct d2d_glyph_atlas *atlas = &context->glyph_atlas;
++    unsigned int stride = sizeof(struct d2d_batch_vertex);
++    struct d2d_batch *batch = &context->batch;
++    ID3DDeviceContextState *prev_state = NULL;
++    ID3D11DeviceContext1 *d3d_context;
++    unsigned int vb_offset, ib_offset;
++    D3D11_MAPPED_SUBRESOURCE map_desc;
++    size_t index_count;
++    D3D11_VIEWPORT vp;
++    HRESULT hr;
++
++    if (!batch->vertex_count)
++        return;
++
++    index_count = batch->index_count;
++    context->target.bitmap->batch_context = NULL;
++
++    if (context->cs)
++        EnterCriticalSection(context->cs);
++
++    ID3D11Device1_GetImmediateContext1(context->d3d_device, &d3d_context);
++
++    if (FAILED(hr = d2d_batch_create_resources(context))
++            || FAILED(hr = d2d_device_context_stream(context, &batch->vb, D3D11_BIND_VERTEX_BUFFER,
++            batch->vertices, batch->vertex_count * sizeof(*batch->vertices), &vb_offset))
++            || FAILED(hr = d2d_device_context_stream(context, &batch->ib, D3D11_BIND_INDEX_BUFFER,
++            batch->indices, index_count * sizeof(*batch->indices), &ib_offset))
++            || FAILED(hr = ID3D11DeviceContext1_Map(d3d_context, (ID3D11Resource *)batch->cb,
++            0, D3D11_MAP_WRITE_DISCARD, 0, &map_desc)))
++    {
++        WARN("Failed to prepare the batch, hr %#lx.\n", hr);
++        goto done;
++    }
++    ((struct d2d_vec4 *)map_desc.pData)->x = 2.0f / context->pixel_size.width;
++    ((struct d2d_vec4 *)map_desc.pData)->y = -2.0f / context->pixel_size.height;
++    ((struct d2d_vec4 *)map_desc.pData)->z = 0.0f;
++    ((struct d2d_vec4 *)map_desc.pData)->w = 0.0f;
++    ID3D11DeviceContext1_Unmap(d3d_context, (ID3D11Resource *)batch->cb, 0);
++
++    if (!IsRectEmpty(&atlas->dirty))
++    {
++        D3D11_BOX box;
++
++        box.left = atlas->dirty.left;
++        box.top = atlas->dirty.top;
++        box.front = 0;
++        box.right = atlas->dirty.right;
++        box.bottom = atlas->dirty.bottom;
++        box.back = 1;
++        ID3D11DeviceContext1_UpdateSubresource(d3d_context, (ID3D11Resource *)atlas->texture, 0, &box,
++                atlas->data + box.top * D2D_GLYPH_ATLAS_SIZE + box.left, D2D_GLYPH_ATLAS_SIZE, 0);
++        SetRectEmpty(&atlas->dirty);
++    }
++
++    if (context->drawing)
++        d2d_device_context_activate(context);
++    else
++        ID3D11DeviceContext1_SwapDeviceContextState(d3d_context, context->d3d_state, &prev_state);
++
++    vp.TopLeftX = 0;
++    vp.TopLeftY = 0;
++    vp.Width = context->pixel_size.width;
++    vp.Height = context->pixel_size.height;
++    vp.MinDepth = 0.0f;
++    vp.MaxDepth = 1.0f;
++
++    ID3D11DeviceContext1_IASetInputLayout(d3d_context, batch->il);
++    ID3D11DeviceContext1_IASetPrimitiveTopology(d3d_context, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++    ID3D11DeviceContext1_IASetIndexBuffer(d3d_context, batch->ib.buffer, DXGI_FORMAT_R16_UINT, ib_offset);
++    ID3D11DeviceContext1_IASetVertexBuffers(d3d_context, 0, 1, &batch->vb.buffer, &stride, &vb_offset);
++    ID3D11DeviceContext1_VSSetConstantBuffers(d3d_context, 0, 1, &batch->cb);
++    ID3D11DeviceContext1_VSSetShader(d3d_context, batch->vs, NULL, 0);
++    ID3D11DeviceContext1_PSSetShader(d3d_context, batch->ps, NULL, 0);
++    if (atlas->srv)
++        ID3D11DeviceContext1_PSSetShaderResources(d3d_context, 0, 1, &atlas->srv);
++    ID3D11DeviceContext1_RSSetViewports(d3d_context, 1, &vp);
++    ID3D11DeviceContext1_RSSetScissorRects(d3d_context, 1, &batch->scissor_rect);
++    ID3D11DeviceContext1_RSSetState(d3d_context, context->rs);
++    ID3D11DeviceContext1_OMSetRenderTargets(d3d_context, 1, &context->target.bitmap->rtv, NULL);
++    ID3D11DeviceContext1_OMSetBlendState(d3d_context, context->bs, NULL, D3D11_DEFAULT_SAMPLE_MASK);
++    ID3D11DeviceContext1_DrawIndexed(d3d_context, index_count, 0, 0);
++
++    if (prev_state)
++    {
++        ID3D11DeviceContext1_SwapDeviceContextState(d3d_context, prev_state, NULL);
++        ID3DDeviceContextState_Release(prev_state);
++    }
++
++done:
++    batch->vertex_count = 0;
++    batch->index_count = 0;
++    ID3D11DeviceContext1_Release(d3d_context);
++    if (context->cs)
++        LeaveCriticalSection(context->cs);
++}
++
++static BOOL d2d_device_context_can_batch(const struct d2d_device_context *context, const struct d2d_brush *brush)
++{
++    const D2D1_COLOR_F *c;
++
++    if (!context->drawing || !brush || brush->type != D2D_BRUSH_TYPE_SOLID || context->target.type != D2D_TARGET_BITMAP
++            || !context->device->precompiled_batch_vs || !context->device->precompiled_batch_ps)
++        return FALSE;
++
++    c = &brush->u.solid.color;
++    return c->r >= 0.0f && c->r <= 1.0f && c->g >= 0.0f && c->g <= 1.0f && c->b >= 0.0f && c->b <= 1.0f
++            && c->a >= 0.0f && c->a <= 1.0f;
++}
++
++/* Returns room for vertices and indices, or NULL. The indices are relative to "base". */
++static struct d2d_batch_vertex *d2d_device_context_batch_reserve(struct d2d_device_context *context,
++        size_t vertex_count, size_t index_count, UINT16 **indices, unsigned int *base)
++{
++    struct d2d_batch *batch = &context->batch;
++    struct d2d_batch_vertex *vertices;
++    D3D11_RECT scissor_rect;
++
++    d2d_device_context_get_scissor_rect(context, &scissor_rect);
++    if (batch->vertex_count && (batch->vertex_count + vertex_count > D2D_BATCH_MAX_VERTICES
++            || memcmp(&scissor_rect, &batch->scissor_rect, sizeof(scissor_rect))))
++        d2d_device_context_flush_batch(context);
++
++    if (!d2d_array_reserve((void **)&batch->vertices, &batch->vertices_size,
++            batch->vertex_count + vertex_count, sizeof(*batch->vertices))
++            || !d2d_array_reserve((void **)&batch->indices, &batch->indices_size,
++            batch->index_count + index_count, sizeof(*batch->indices)))
++        return NULL;
++
++    if (!batch->vertex_count)
++    {
++        batch->scissor_rect = scissor_rect;
++        context->target.bitmap->batch_context = context;
++    }
++
++    vertices = &batch->vertices[batch->vertex_count];
++    *indices = &batch->indices[batch->index_count];
++    *base = batch->vertex_count;
++    batch->vertex_count += vertex_count;
++    batch->index_count += index_count;
++
++    return vertices;
++}
++
++/* Drops the vertices that were added last when all of them are on the same side outside of the clip rectangle. */
++static void d2d_device_context_batch_cull(struct d2d_device_context *context, size_t vertex_count, size_t index_count)
++{
++    struct d2d_batch *batch = &context->batch;
++    const struct d2d_batch_vertex *v = &batch->vertices[batch->vertex_count - vertex_count];
++    float l = batch->scissor_rect.left - 1.0f, r = batch->scissor_rect.right + 1.0f;
++    float t = batch->scissor_rect.top - 1.0f, b = batch->scissor_rect.bottom + 1.0f;
++    BOOL left = TRUE, right = TRUE, top = TRUE, bottom = TRUE;
++    size_t i;
++
++    for (i = 0; i < vertex_count && (left || right || top || bottom); ++i)
++    {
++        left &= v[i].position.x < l;
++        right &= v[i].position.x > r;
++        top &= v[i].position.y < t;
++        bottom &= v[i].position.y > b;
++    }
++    if (!left && !right && !top && !bottom)
++        return;
++
++    batch->vertex_count -= vertex_count;
++    batch->index_count -= index_count;
++    if (!batch->vertex_count)
++        context->target.bitmap->batch_context = NULL;
++}
++
++static void d2d_batch_init_vertex(struct d2d_batch_vertex *v, const struct d2d_brush *brush, UINT32 type)
++{
++    float opacity = max(0.0f, min(brush->opacity, 1.0f)) * 65535.0f, alpha = brush->u.solid.color.a * opacity;
++
++    memset(v, 0, sizeof(*v));
++    v->colour[0] = brush->u.solid.color.r * alpha + 0.5f;
++    v->colour[1] = brush->u.solid.color.g * alpha + 0.5f;
++    v->colour[2] = brush->u.solid.color.b * alpha + 0.5f;
++    v->colour[3] = alpha + 0.5f;
++    v->type = type;
++}
++
++static void d2d_batch_add_faces(UINT16 *indices, unsigned int base, const struct d2d_face *faces, size_t face_count)
++{
++    size_t i;
++
++    for (i = 0; i < face_count; ++i)
++    {
++        indices[i * 3 + 0] = base + faces[i].v[0];
++        indices[i * 3 + 1] = base + faces[i].v[1];
++        indices[i * 3 + 2] = base + faces[i].v[2];
++    }
++}
++
++static UINT16 d2d_float_to_half(float f)
++{
++    UINT32 u, sign, e;
++
++    memcpy(&u, &f, sizeof(u));
++    sign = (u >> 16) & 0x8000;
++    u &= 0x7fffffff;
++    if (u >= 0x477ff000) /* 65520.0f */
++        return sign | 0x7bff;
++    if (u < 0x38800000)
++    {
++        if ((e = u >> 23) < 102)
++            return sign;
++        u = (u & 0x7fffff) | 0x800000;
++        return sign | ((u + (1u << (125 - e))) >> (126 - e));
++    }
++    return sign | ((u - 0x38000000 + 0x1000) >> 13);
++}
++
++/* The transform from DIPs to pixels. */
++static void d2d_device_context_get_pixel_transform(const struct d2d_device_context *context, D2D1_MATRIX_3X2_F *m)
++{
++    float scale_x = context->desc.dpiX / 96.0f, scale_y = context->desc.dpiY / 96.0f;
++
++    *m = context->drawing_state.transform;
++    m->_11 *= scale_x;
++    m->_21 *= scale_x;
++    m->_31 *= scale_x;
++    m->_12 *= scale_y;
++    m->_22 *= scale_y;
++    m->_32 *= scale_y;
++}
++
++/* The offset of a vertex of an outline from the path, for a stroke of width 2. See "shape_vs_code_outline". */
++static inline D2D1_POINT_2F d2d_batch_get_outline_offset(const D2D1_MATRIX_3X2_F *geom,
++        const D2D1_POINT_2F *prev, const D2D1_POINT_2F *next)
++{
++    D2D1_POINT_2F q_prev, q_next, v_p, q_i;
++    float l;
++
++    q_prev.x = geom->_11 * prev->x + geom->_21 * prev->y;
++    q_prev.y = geom->_12 * prev->x + geom->_22 * prev->y;
++    l = sqrtf(q_prev.x * q_prev.x + q_prev.y * q_prev.y);
++    q_prev.x /= l;
++    q_prev.y /= l;
++    if (prev->x == next->x && prev->y == next->y)
++    {
++        d2d_point_set(&q_i, -q_prev.y, q_prev.x);
++        return q_i;
++    }
++    q_next.x = geom->_11 * next->x + geom->_21 * next->y;
++    q_next.y = geom->_12 * next->x + geom->_22 * next->y;
++    l = sqrtf(q_next.x * q_next.x + q_next.y * q_next.y);
++    q_next.x /= l;
++    q_next.y /= l;
++
++    v_p.x = -q_prev.y;
++    v_p.y = q_prev.x;
++    l = -(v_p.x * q_next.x + v_p.y * q_next.y) / (1.0f + (q_prev.x * q_next.x + q_prev.y * q_next.y));
++    q_i.x = l * q_prev.x + v_p.x;
++    q_i.y = l * q_prev.y + v_p.y;
++
++    return q_i;
++}
++
++static void d2d_batch_set_curve_outline_vertex(struct d2d_batch_vertex *v, const struct d2d_curve_outline_vertex *src,
++        const D2D1_MATRIX_3X2_F *geom, const D2D1_MATRIX_3X2_F *rt, float half_width, BOOL is_arc)
++{
++    D2D1_POINT_2F position, p, p0, p1, p2, q_i, v_p, r1, r;
++    float l, d;
++
++    d2d_point_transform(&position, geom, src->position.x, src->position.y);
++    d2d_point_transform(&p0, geom, src->p0.x, src->p0.y);
++    d2d_point_transform(&p1, geom, src->p1.x, src->p1.y);
++    d2d_point_transform(&p2, geom, src->p2.x, src->p2.y);
++    q_i = d2d_batch_get_outline_offset(geom, &src->prev, &src->next);
++    position.x += half_width * q_i.x;
++    position.y += half_width * q_i.y;
++    d2d_point_transform(&v->position, rt, position.x, position.y);
++
++    d2d_point_set(&p, position.x - p0.x, position.y - p0.y);
++    d2d_point_set(&p1, p1.x - p0.x, p1.y - p0.y);
++    d2d_point_set(&p2, p2.x - p0.x, p2.y - p0.y);
++
++    if (is_arc)
++    {
++        d = p1.x * p2.y - p2.x * p1.y;
++        v->texcoord.x = (p1.y * p.x - p1.x * p.y) / d + 1.0f;
++        v->texcoord.y = ((p2.y - p1.y) * p.x + (p1.x - p2.x) * p.y) / d;
++        return;
++    }
++
++    r.x = rt->_11 * p2.x + rt->_21 * p2.y;
++    r.y = rt->_12 * p2.x + rt->_22 * p2.y;
++    l = sqrtf(r.x * r.x + r.y * r.y);
++    v_p.x = -r.y / l;
++    v_p.y = r.x / l;
++    r1.x = rt->_11 * p1.x + rt->_21 * p1.y;
++    r1.y = rt->_12 * p1.x + rt->_22 * p1.y;
++    d = d2d_point_dot(&r1, &v_p);
++    if (fabsf(d) < 1.0f)
++    {
++        r.x = rt->_11 * p.x + rt->_21 * p.y;
++        r.y = rt->_12 * p.x + rt->_22 * p.y;
++        v->texcoord.x = 0.0f;
++        v->texcoord.y = d2d_point_dot(&r, &v_p);
++        v->side[0] = v->side[1] = 0;
++    }
++    else
++    {
++        float scale = d < 0.0f ? -32767.0f : 32767.0f;
++
++        v->side[0] = isnan(v_p.x) ? 0 : (INT16)(v_p.x * scale);
++        v->side[1] = isnan(v_p.y) ? 0 : (INT16)(v_p.y * scale);
++        d = -p1.y * p2.x + p1.x * p2.y;
++        v_p.x = p.y / d;
++        v_p.y = -p.x / d;
++        v->texcoord.x = v_p.x * (p1.x - 0.5f * p2.x) + v_p.y * (p1.y - 0.5f * p2.y);
++        v->texcoord.y = v_p.x * p1.x + v_p.y * p1.y;
++    }
++}
++
++static BOOL d2d_device_context_batch_draw_geometry(struct d2d_device_context *context,
++        const struct d2d_geometry *geometry, const struct d2d_brush *brush, float stroke_width)
++{
++    size_t vertex_count, index_count, i;
++    float half_width = 0.5f * stroke_width;
++    struct d2d_batch_vertex *v, init;
++    const D2D1_MATRIX_3X2_F *geom;
++    D2D1_MATRIX_3X2_F rt;
++    unsigned int base;
++    UINT16 *indices;
++
++    vertex_count = geometry->outline.vertex_count + geometry->outline.bezier_count + geometry->outline.arc_count;
++    index_count = 3 * (geometry->outline.face_count + geometry->outline.bezier_face_count
++            + geometry->outline.arc_face_count);
++    if (vertex_count > D2D_BATCH_MAX_GEOMETRY_VERTICES || !d2d_device_context_can_batch(context, brush))
++        return FALSE;
++    if (!index_count)
++        return TRUE;
++    if (!(v = d2d_device_context_batch_reserve(context, vertex_count, index_count, &indices, &base)))
++        return FALSE;
++
++    geom = (const D2D1_MATRIX_3X2_F *)&geometry->transform;
++    d2d_device_context_get_pixel_transform(context, &rt);
++    d2d_batch_init_vertex(&init, brush, D2D_BATCH_PLAIN);
++
++    for (i = 0; i < geometry->outline.vertex_count; ++i, ++v)
++    {
++        const struct d2d_outline_vertex *src = &geometry->outline.vertices[i];
++        D2D1_POINT_2F p, q_i;
++
++        q_i = d2d_batch_get_outline_offset(geom, &src->prev, &src->next);
++        d2d_point_transform(&p, geom, src->position.x, src->position.y);
++        *v = init;
++        d2d_point_transform(&v->position, &rt, p.x + half_width * q_i.x, p.y + half_width * q_i.y);
++    }
++    d2d_batch_add_faces(indices, base, geometry->outline.faces, geometry->outline.face_count);
++    indices += 3 * geometry->outline.face_count;
++    base += geometry->outline.vertex_count;
++
++    if (!geometry->outline.bezier_count && !geometry->outline.arc_count)
++    {
++        d2d_device_context_batch_cull(context, vertex_count, index_count);
++        return TRUE;
++    }
++
++    init.stroke_transform[0] = d2d_float_to_half(rt._11 * half_width);
++    init.stroke_transform[1] = d2d_float_to_half(rt._21 * half_width);
++    init.stroke_transform[2] = d2d_float_to_half(rt._12 * half_width);
++    init.stroke_transform[3] = d2d_float_to_half(rt._22 * half_width);
++
++    init.type = D2D_BATCH_BEZIER_OUTLINE;
++    for (i = 0; i < geometry->outline.bezier_count; ++i, ++v)
++    {
++        *v = init;
++        d2d_batch_set_curve_outline_vertex(v, &geometry->outline.beziers[i], geom, &rt, half_width, FALSE);
++    }
++    d2d_batch_add_faces(indices, base, geometry->outline.bezier_faces, geometry->outline.bezier_face_count);
++    indices += 3 * geometry->outline.bezier_face_count;
++    base += geometry->outline.bezier_count;
++
++    init.type = D2D_BATCH_ARC_OUTLINE;
++    for (i = 0; i < geometry->outline.arc_count; ++i, ++v)
++    {
++        *v = init;
++        d2d_batch_set_curve_outline_vertex(v, &geometry->outline.arcs[i], geom, &rt, half_width, TRUE);
++    }
++    d2d_batch_add_faces(indices, base, geometry->outline.arc_faces, geometry->outline.arc_face_count);
++    d2d_device_context_batch_cull(context, vertex_count, index_count);
++
++    return TRUE;
++}
++
++static BOOL d2d_device_context_batch_fill_geometry(struct d2d_device_context *context,
++        const struct d2d_geometry *geometry, const struct d2d_brush *brush)
++{
++    size_t vertex_count, index_count, curve_count, i;
++    struct d2d_batch_vertex *v, init;
++    const D2D1_MATRIX_3X2_F *geom;
++    D2D1_MATRIX_3X2_F rt;
++    D2D1_POINT_2F p;
++    unsigned int base;
++    UINT16 *indices;
++
++    curve_count = geometry->fill.bezier_vertex_count + geometry->fill.arc_vertex_count;
++    vertex_count = geometry->fill.vertex_count + curve_count;
++    index_count = 3 * geometry->fill.face_count + curve_count;
++    if (vertex_count > D2D_BATCH_MAX_GEOMETRY_VERTICES || !d2d_device_context_can_batch(context, brush))
++        return FALSE;
++    if (!index_count)
++        return TRUE;
++    if (!(v = d2d_device_context_batch_reserve(context, vertex_count, index_count, &indices, &base)))
++        return FALSE;
++
++    geom = (const D2D1_MATRIX_3X2_F *)&geometry->transform;
++    d2d_device_context_get_pixel_transform(context, &rt);
++    d2d_batch_init_vertex(&init, brush, D2D_BATCH_PLAIN);
++
++    for (i = 0; i < geometry->fill.vertex_count; ++i, ++v)
++    {
++        d2d_point_transform(&p, geom, geometry->fill.vertices[i].x, geometry->fill.vertices[i].y);
++        *v = init;
++        d2d_point_transform(&v->position, &rt, p.x, p.y);
++    }
++    d2d_batch_add_faces(indices, base, geometry->fill.faces, geometry->fill.face_count);
++    indices += 3 * geometry->fill.face_count;
++    base += geometry->fill.vertex_count;
++
++    for (i = 0; i < curve_count; ++i, ++v)
++    {
++        const struct d2d_curve_vertex *src;
++
++        init.type = i < geometry->fill.bezier_vertex_count ? D2D_BATCH_BEZIER : D2D_BATCH_ARC;
++        if (init.type == D2D_BATCH_BEZIER)
++            src = &geometry->fill.bezier_vertices[i];
++        else
++            src = &geometry->fill.arc_vertices[i - geometry->fill.bezier_vertex_count];
++        d2d_point_transform(&p, geom, src->position.x, src->position.y);
++        *v = init;
++        d2d_point_transform(&v->position, &rt, p.x, p.y);
++        v->texcoord.x = src->texcoord.u;
++        v->texcoord.y = src->texcoord.v;
++        v->side[0] = src->texcoord.sign > 0.0f ? 32767 : src->texcoord.sign < 0.0f ? -32767 : 0;
++        indices[i] = base + i;
++    }
++    d2d_device_context_batch_cull(context, vertex_count, index_count);
++
++    return TRUE;
++}
++
++static BOOL d2d_device_context_batch_quad(struct d2d_device_context *context, const D2D1_POINT_2F *p,
++        const D2D1_POINT_2F *texcoord, const struct d2d_brush *brush, UINT32 type)
++{
++    static const struct d2d_face faces[] = {{{1, 2, 0}}, {{0, 2, 3}}};
++    struct d2d_batch_vertex *v;
++    unsigned int base, i;
++    UINT16 *indices;
++
++    if (!(v = d2d_device_context_batch_reserve(context, 4, 6, &indices, &base)))
++        return FALSE;
++
++    d2d_batch_init_vertex(&v[0], brush, type);
++    v[3] = v[2] = v[1] = v[0];
++    for (i = 0; i < 4; ++i)
++    {
++        v[i].position = p[i];
++        if (texcoord)
++            v[i].texcoord = texcoord[i];
++    }
++    d2d_batch_add_faces(indices, base, faces, ARRAY_SIZE(faces));
++    d2d_device_context_batch_cull(context, 4, 6);
++
++    return TRUE;
++}
++
++static BOOL d2d_device_context_batch_fill_rectangle(struct d2d_device_context *context,
++        const D2D1_RECT_F *rect, const struct d2d_brush *brush)
++{
++    float l, r, t, b;
++    D2D1_MATRIX_3X2_F rt;
++    D2D1_POINT_2F p[4];
++
++    if (!d2d_device_context_can_batch(context, brush))
++        return FALSE;
++
++    l = min(rect->left, rect->right);
++    r = max(rect->left, rect->right);
++    t = min(rect->top, rect->bottom);
++    b = max(rect->top, rect->bottom);
++
++    d2d_device_context_get_pixel_transform(context, &rt);
++    d2d_point_transform(&p[0], &rt, l, t);
++    d2d_point_transform(&p[1], &rt, l, b);
++    d2d_point_transform(&p[2], &rt, r, b);
++    d2d_point_transform(&p[3], &rt, r, t);
++
++    return d2d_device_context_batch_quad(context, p, NULL, brush, D2D_BATCH_PLAIN);
++}
++
++static BOOL d2d_device_context_batch_glyphs(struct d2d_device_context *context, int x, int y,
++        unsigned int width, unsigned int height, unsigned int atlas_x, unsigned int atlas_y, const struct d2d_brush *brush)
++{
++    D2D1_POINT_2F p[4], texcoord[4];
++
++    d2d_point_set(&p[0], x, y);
++    d2d_point_set(&p[1], x, y + (int)height);
++    d2d_point_set(&p[2], x + (int)width, y + (int)height);
++    d2d_point_set(&p[3], x + (int)width, y);
++    d2d_point_set(&texcoord[0], atlas_x, atlas_y);
++    d2d_point_set(&texcoord[1], atlas_x, atlas_y + height);
++    d2d_point_set(&texcoord[2], atlas_x + width, atlas_y + height);
++    d2d_point_set(&texcoord[3], atlas_x + width, atlas_y);
++
++    return d2d_device_context_batch_quad(context, p, texcoord, brush, D2D_BATCH_GLYPHS);
++}
++
+ /* Draws a list of vertices, with 16-bit indices when "index_count" is not zero. */
+ static void d2d_device_context_draw_vertices(struct d2d_device_context *context, enum d2d_shape_type shape_type,
+         const void *indices, size_t index_count, const void *vertices, size_t vertex_count, unsigned int stride,
+@@ -1008,6 +1644,9 @@
+ {
+     HRESULT hr;
+ 
++    if (d2d_device_context_batch_draw_geometry(render_target, geometry, brush, stroke_width))
++        return;
++
+     if (FAILED(hr = d2d_device_context_update_vs_cb(render_target, &geometry->transform, stroke_width)))
+     {
+         WARN("Failed to update vs constant buffer, hr %#lx.\n", hr);
+@@ -1084,6 +1723,9 @@
+ {
+     HRESULT hr;
+ 
++    if (!opacity_brush && d2d_device_context_batch_fill_geometry(render_target, geometry, brush))
++        return;
++
+     if (FAILED(hr = d2d_device_context_update_vs_cb(render_target, &geometry->transform, 0.0f)))
+     {
+         WARN("Failed to update vs constant buffer, hr %#lx.\n", hr);
+@@ -1414,7 +2056,10 @@
+ {
+     struct list bucket_entry, mru_entry;
+     ID2D1PathGeometry *geometry;
+-    ID2D1Bitmap *bitmap;
++    BYTE *coverage;
++    UINT16 *sums;           /* Glyphs keep the sum of the samples of each pixel. */
++    ID2D1Bitmap *bitmap;    /* Only created when the run can not be batched. */
++    unsigned int atlas_x, atlas_y, atlas_generation;
+     RECT bounds;            /* Relative to the origin of the run, in pixels. */
+     size_t key_size, size;
+     unsigned int hash;
+@@ -1435,6 +2080,8 @@
+         ID2D1PathGeometry_Release(entry->geometry);
+     if (entry->bitmap)
+         ID2D1Bitmap_Release(entry->bitmap);
++    free(entry->coverage);
++    free(entry->sums);
+     free(entry);
+ }
+ 
+@@ -1453,6 +2100,7 @@
+ 
+     LIST_FOR_EACH_ENTRY_SAFE(entry, next, &cache->mru, struct d2d_glyph_run_entry, mru_entry)
+         d2d_glyph_run_cache_remove(cache, entry);
++    free(cache->key);
+ }
+ 
+ /* Returns a new, empty entry when the run is not in the cache. It is not part of the cache until
+@@ -1460,19 +2108,23 @@
+ static struct d2d_glyph_run_entry *d2d_glyph_run_cache_get(struct d2d_glyph_run_cache *cache,
+         const DWRITE_GLYPH_RUN *run, const float *m, unsigned int sub_x, unsigned int sub_y, BOOL *found)
+ {
+-    struct d2d_glyph_run_entry *entry, *cached;
++    struct d2d_glyph_run_entry *entry;
+     struct d2d_glyph_run_key *key;
++    unsigned int hash;
+     size_t key_size, i;
+     BYTE *ptr;
+ 
+     key_size = sizeof(*key) + run->glyphCount * (sizeof(*run->glyphIndices)
+             + (run->glyphAdvances ? sizeof(*run->glyphAdvances) : 0)
+             + (run->glyphOffsets ? sizeof(*run->glyphOffsets) : 0));
+-    if (!(entry = calloc(1, offsetof(struct d2d_glyph_run_entry, key[key_size]))))
++    key_size = (key_size + 3) & ~(size_t)3;
++    if (!d2d_array_reserve((void **)&cache->key, &cache->key_size, key_size, 1))
+         return NULL;
+ 
+-    /* The entry is zero initialised, so that padding can be compared. */
+-    key = (struct d2d_glyph_run_key *)entry->key;
++    /* Clear the padding, so that keys can be compared. */
++    memset(cache->key, 0, sizeof(*key));
++    memset(cache->key + key_size - 4, 0, 4);
++    key = (struct d2d_glyph_run_key *)cache->key;
+     key->font_face = run->fontFace;
+     key->em_size = run->fontEmSize;
+     if (m)
+@@ -1497,25 +2149,31 @@
+     }
+     memcpy(ptr, run->glyphIndices, run->glyphCount * sizeof(*run->glyphIndices));
+ 
+-    entry->key_size = key_size;
+-    entry->hash = 2166136261u;
+-    for (i = 0; i < key_size; ++i)
+-        entry->hash = (entry->hash ^ entry->key[i]) * 16777619u;
++    hash = 2166136261u;
++    for (i = 0; i < key_size / 4; ++i)
++    {
++        hash = (hash ^ ((const UINT32 *)cache->key)[i]) * 16777619u;
++        hash ^= hash >> 15;
++    }
+ 
+-    LIST_FOR_EACH_ENTRY(cached, &cache->buckets[entry->hash % ARRAY_SIZE(cache->buckets)],
++    LIST_FOR_EACH_ENTRY(entry, &cache->buckets[hash % ARRAY_SIZE(cache->buckets)],
+             struct d2d_glyph_run_entry, bucket_entry)
+     {
+-        if (cached->hash == entry->hash && cached->key_size == key_size && !memcmp(cached->key, entry->key, key_size))
++        if (entry->hash == hash && entry->key_size == key_size && !memcmp(entry->key, cache->key, key_size))
+         {
+-            free(entry);
+-            list_remove(&cached->mru_entry);
+-            list_add_head(&cache->mru, &cached->mru_entry);
++            list_remove(&entry->mru_entry);
++            list_add_head(&cache->mru, &entry->mru_entry);
+             *found = TRUE;
+-            return cached;
++            return entry;
+         }
+     }
+ 
+     *found = FALSE;
++    if (!(entry = calloc(1, offsetof(struct d2d_glyph_run_entry, key[key_size]))))
++        return NULL;
++    memcpy(entry->key, cache->key, key_size);
++    entry->key_size = key_size;
++    entry->hash = hash;
+     return entry;
+ }
+ 
+@@ -1549,36 +2207,213 @@
+     return t->_11 != 1.0f || t->_12 != 0.0f || t->_21 != 0.0f || t->_22 != 1.0f;
+ }
+ 
++/* Rasterises a run at a multiple of its size, and adds up the coverage of the pixels. "sums" is not set for an
++ * empty run. */
++static HRESULT d2d_rasterise_glyph_run(const DWRITE_GLYPH_RUN *run, const DWRITE_MATRIX *matrix, int factor,
++        RECT *bounds, UINT16 **sums)
++{
++    int src_width, src_height, width, height, x, y;
++    IDWriteGlyphRunAnalysis *analysis;
++    IDWriteFactory2 *dwrite_factory;
++    BYTE *src = NULL;
++    RECT src_bounds;
++    HRESULT hr;
++
++    *sums = NULL;
++
++    if (FAILED(hr = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, &IID_IDWriteFactory2,
++            (IUnknown **)&dwrite_factory)))
++        return hr;
++    hr = IDWriteFactory2_CreateGlyphRunAnalysis(dwrite_factory, run, matrix, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
++            DWRITE_MEASURING_MODE_NATURAL, DWRITE_GRID_FIT_MODE_DEFAULT, DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE,
++            0.0f, 0.0f, &analysis);
++    IDWriteFactory2_Release(dwrite_factory);
++    if (FAILED(hr))
++        return hr;
++
++    if (FAILED(hr = IDWriteGlyphRunAnalysis_GetAlphaTextureBounds(analysis, DWRITE_TEXTURE_ALIASED_1x1, &src_bounds))
++            || IsRectEmpty(&src_bounds))
++        goto done;
++
++    src_width = src_bounds.right - src_bounds.left;
++    src_height = src_bounds.bottom - src_bounds.top;
++    bounds->left = floorf((float)src_bounds.left / factor);
++    bounds->top = floorf((float)src_bounds.top / factor);
++    bounds->right = ceilf((float)src_bounds.right / factor);
++    bounds->bottom = ceilf((float)src_bounds.bottom / factor);
++    width = bounds->right - bounds->left;
++    height = bounds->bottom - bounds->top;
++
++    if (width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION)
++    {
++        hr = E_INVALIDARG;
++        goto done;
++    }
++
++    if (!(src = malloc(src_width * src_height)) || !(*sums = calloc(width * height, sizeof(**sums))))
++    {
++        hr = E_OUTOFMEMORY;
++        goto done;
++    }
++    if (FAILED(hr = IDWriteGlyphRunAnalysis_CreateAlphaTexture(analysis, DWRITE_TEXTURE_ALIASED_1x1,
++            &src_bounds, src, src_width * src_height)))
++        goto done;
++
++    for (y = 0; y < src_height; ++y)
++    {
++        UINT16 *dst = *sums + (y + src_bounds.top - bounds->top * factor) / factor * width;
++        int dst_x = src_bounds.left - bounds->left * factor;
++        const BYTE *row = src + y * src_width;
++
++        for (x = 0; x < src_width; ++x)
++            dst[(x + dst_x) / factor] += row[x];
++    }
++
++done:
++    IDWriteGlyphRunAnalysis_Release(analysis);
++    free(src);
++    if (FAILED(hr))
++    {
++        free(*sums);
++        *sums = NULL;
++    }
++    return hr;
++}
++
++static int d2d_floor_div(int a, int b)
++{
++    return a >= 0 ? a / b : -((b - 1 - a) / b);
++}
++
++/* Composes the coverage of a run from glyphs that are kept from other runs. The glyphs are placed like DirectWrite does
++ * it, for the result to be the same as when the whole run is rasterised. */
++static HRESULT d2d_device_context_compose_glyph_run(struct d2d_device_context *context, const DWRITE_GLYPH_RUN *run,
++        const DWRITE_MATRIX *matrix, int factor, RECT *bounds, UINT16 **sums)
++{
++    struct
++    {
++        const struct d2d_glyph_run_entry *entry;
++        int x, y;
++    } glyphs[64];
++    float m[4] = {matrix->m11, matrix->m12, matrix->m21, matrix->m22};
++    int origin_x, origin_y, x, y, width, height;
++    unsigned int i, count = 0;
++    float advance = 0.0f;
++    HRESULT hr;
++
++    *sums = NULL;
++    SetRectEmpty(bounds);
++
++    for (i = 0; i < run->glyphCount; ++i)
++    {
++        DWRITE_GLYPH_RUN glyph_run = {run->fontFace, run->fontEmSize, 1, &run->glyphIndices[i]};
++        float glyph_x = advance, glyph_y = 0.0f, zero_advance = 0.0f;
++        struct d2d_glyph_run_entry *entry;
++        unsigned int sub_x, sub_y;
++        BOOL found;
++        RECT rect;
++
++        if (run->glyphOffsets)
++        {
++            glyph_x += run->glyphOffsets[i].advanceOffset;
++            glyph_y -= run->glyphOffsets[i].ascenderOffset;
++        }
++        advance += run->glyphAdvances[i];
++
++        origin_x = glyph_x * matrix->m11 + glyph_y * matrix->m21 + matrix->dx;
++        origin_y = glyph_x * matrix->m12 + glyph_y * matrix->m22 + matrix->dy;
++        glyphs[count].x = d2d_floor_div(origin_x, factor);
++        glyphs[count].y = d2d_floor_div(origin_y, factor);
++        sub_x = origin_x - glyphs[count].x * factor;
++        sub_y = origin_y - glyphs[count].y * factor;
++
++        if (!(entry = d2d_glyph_run_cache_get(&context->glyph_cache, &glyph_run, m,
++                sub_x | (factor << 8), sub_y, &found)))
++            return E_OUTOFMEMORY;
++        if (!found)
++        {
++            DWRITE_MATRIX glyph_matrix = *matrix;
++
++            glyph_run.glyphAdvances = &zero_advance;
++            glyph_matrix.dx = sub_x;
++            glyph_matrix.dy = sub_y;
++            if (FAILED(hr = d2d_rasterise_glyph_run(&glyph_run, &glyph_matrix, factor, &entry->bounds, &entry->sums)))
++            {
++                free(entry);
++                return hr;
++            }
++            d2d_glyph_run_cache_add(&context->glyph_cache, entry, (entry->bounds.right - entry->bounds.left)
++                    * (entry->bounds.bottom - entry->bounds.top) * sizeof(*entry->sums));
++        }
++
++        if (!entry->sums)
++            continue;
++        glyphs[count].entry = entry;
++        rect = entry->bounds;
++        OffsetRect(&rect, glyphs[count].x, glyphs[count].y);
++        UnionRect(bounds, bounds, &rect);
++        ++count;
++    }
++
++    if (!count)
++        return S_OK;
++
++    width = bounds->right - bounds->left;
++    height = bounds->bottom - bounds->top;
++    if (width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION)
++        return E_INVALIDARG;
++    if (!(*sums = calloc(width * height, sizeof(**sums))))
++        return E_OUTOFMEMORY;
++
++    for (i = 0; i < count; ++i)
++    {
++        const struct d2d_glyph_run_entry *entry = glyphs[i].entry;
++        int glyph_width = entry->bounds.right - entry->bounds.left;
++        int glyph_height = entry->bounds.bottom - entry->bounds.top;
++        const UINT16 *src = entry->sums;
++        UINT16 *dst = *sums + (glyphs[i].y + entry->bounds.top - bounds->top) * width
++                + glyphs[i].x + entry->bounds.left - bounds->left;
++
++        for (y = 0; y < glyph_height; ++y, src += glyph_width, dst += width)
++        {
++            for (x = 0; x < glyph_width; ++x)
++                dst[x] = min(dst[x] + src[x], 255 * factor * factor);
++        }
++    }
++
++    return S_OK;
++}
++
+ /* Renders the coverage of a run under the current transform, relative to its origin. The run is rasterised at a
+  * multiple of its size, which positions the glyphs with subpixel precision and smooths both directions. */
+ static HRESULT d2d_device_context_render_scaled_glyph_run(struct d2d_device_context *context,
+         const DWRITE_GLYPH_RUN *glyph_run, const float *m, unsigned int sub_x, unsigned int sub_y,
+         struct d2d_glyph_run_entry *entry, size_t *size)
+ {
+-    unsigned int factor, i, x, y, width, height, src_width, src_height;
+-    DWRITE_GLYPH_OFFSET *offsets = NULL;
+-    IDWriteGlyphRunAnalysis *analysis;
+-    D2D1_BITMAP_PROPERTIES bitmap_desc;
+-    IDWriteFactory2 *dwrite_factory;
+-    BYTE *src = NULL, *dst = NULL;
++    DWRITE_GLYPH_OFFSET offsets_buffer[64], *offsets = offsets_buffer;
++    float advances_buffer[64], *advances = advances_buffer;
++    unsigned int factor, i;
++    UINT16 *sums = NULL;
+     DWRITE_GLYPH_RUN run;
+-    float *advances = NULL;
+-    unsigned int *sums = NULL;
+     DWRITE_MATRIX matrix;
+-    D2D1_SIZE_U size_u;
+     float scale;
+-    RECT bounds;
+     HRESULT hr;
+ 
++    *size = 0;
+     scale = d2d_device_context_get_text_scale(context);
+     factor = glyph_run->fontEmSize * scale < 48.0f ? 4 : 2;
+ 
+     run = *glyph_run;
+     run.fontEmSize *= scale * factor;
+-    if (!(offsets = calloc(run.glyphCount, sizeof(*offsets))) || !(advances = calloc(run.glyphCount, sizeof(*advances))))
++    if (run.glyphCount > ARRAY_SIZE(advances_buffer))
+     {
+-        hr = E_OUTOFMEMORY;
+-        goto done;
++        offsets = calloc(run.glyphCount, sizeof(*offsets));
++        advances = calloc(run.glyphCount, sizeof(*advances));
++        if (!offsets || !advances)
++        {
++            hr = E_OUTOFMEMORY;
++            goto done;
++        }
+     }
+     for (i = 0; i < run.glyphCount; ++i)
+     {
+@@ -1609,86 +2444,84 @@
+     matrix.dx = sub_x * factor / 4;
+     matrix.dy = sub_y * factor / 4;
+ 
+-    if (FAILED(hr = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, &IID_IDWriteFactory2,
+-            (IUnknown **)&dwrite_factory)))
+-        goto done;
+-    hr = IDWriteFactory2_CreateGlyphRunAnalysis(dwrite_factory, &run, &matrix, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+-            DWRITE_MEASURING_MODE_NATURAL, DWRITE_GRID_FIT_MODE_DEFAULT, DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+-            0.0f, 0.0f, &analysis);
+-    IDWriteFactory2_Release(dwrite_factory);
+-    if (FAILED(hr))
+-        goto done;
++    if (run.glyphCount <= ARRAY_SIZE(advances_buffer) && run.glyphAdvances && !(run.bidiLevel & 1)
++            && glyph_run->fontEmSize * scale < 128.0f)
++        hr = d2d_device_context_compose_glyph_run(context, &run, &matrix, factor, &entry->bounds, &sums);
++    else
++        hr = d2d_rasterise_glyph_run(&run, &matrix, factor, &entry->bounds, &sums);
+ 
+-    if (FAILED(hr = IDWriteGlyphRunAnalysis_GetAlphaTextureBounds(analysis, DWRITE_TEXTURE_ALIASED_1x1, &bounds)))
+-        goto release;
++    if (SUCCEEDED(hr) && sums)
++    {
++        size_t count = (entry->bounds.right - entry->bounds.left) * (entry->bounds.bottom - entry->bounds.top);
+ 
+-    *size = 0;
+-    if (IsRectEmpty(&bounds))
+-        goto release;
++        if ((entry->coverage = malloc(count)))
++        {
++            for (i = 0; i < count; ++i)
++                entry->coverage[i] = sums[i] / (factor * factor);
++            *size = count;
++        }
++        else
++        {
++            hr = E_OUTOFMEMORY;
++        }
++    }
+ 
+-    src_width = bounds.right - bounds.left;
+-    src_height = bounds.bottom - bounds.top;
+-    entry->bounds.left = floorf((float)bounds.left / factor);
+-    entry->bounds.top = floorf((float)bounds.top / factor);
+-    entry->bounds.right = ceilf((float)bounds.right / factor);
+-    entry->bounds.bottom = ceilf((float)bounds.bottom / factor);
+-    width = entry->bounds.right - entry->bounds.left;
+-    height = entry->bounds.bottom - entry->bounds.top;
++done:
++    free(sums);
++    if (advances != advances_buffer)
++        free(advances);
++    if (offsets != offsets_buffer)
++        free(offsets);
++    return hr;
++}
+ 
+-    if (width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION)
++/* Copies the coverage of a run to the atlas, unless it is there already. */
++static BOOL d2d_glyph_atlas_add(struct d2d_device_context *context, struct d2d_glyph_run_entry *entry)
++{
++    unsigned int width = entry->bounds.right - entry->bounds.left, height = entry->bounds.bottom - entry->bounds.top, y;
++    struct d2d_glyph_atlas *atlas = &context->glyph_atlas;
++    RECT rect;
++
++    if (entry->atlas_generation && entry->atlas_generation == atlas->generation)
++        return TRUE;
++    if (width > D2D_GLYPH_ATLAS_SIZE || height > D2D_GLYPH_ATLAS_SIZE / 8)
++        return FALSE;
++
++    if (!atlas->data)
+     {
+-        hr = E_INVALIDARG;
+-        goto release;
++        if (!(atlas->data = malloc(D2D_GLYPH_ATLAS_SIZE * D2D_GLYPH_ATLAS_SIZE)))
++            return FALSE;
++        atlas->generation = 1;
+     }
+ 
+-    if (!(src = malloc(src_width * src_height)) || !(dst = malloc(width * height))
+-            || !(sums = calloc(width, sizeof(*sums))))
++    if (width > D2D_GLYPH_ATLAS_SIZE - atlas->x)
+     {
+-        hr = E_OUTOFMEMORY;
+-        goto release;
++        atlas->x = 0;
++        atlas->y += atlas->row_height;
++        atlas->row_height = 0;
+     }
+-    if (FAILED(hr = IDWriteGlyphRunAnalysis_CreateAlphaTexture(analysis, DWRITE_TEXTURE_ALIASED_1x1,
+-            &bounds, src, src_width * src_height)))
+-        goto release;
+-
+-    for (y = 0; y < height; ++y)
++    if (height > D2D_GLYPH_ATLAS_SIZE - atlas->y)
+     {
+-        int src_y = (entry->bounds.top + (int)y) * (int)factor - bounds.top;
+-        int src_x = bounds.left - entry->bounds.left * (int)factor;
+-
+-        memset(sums, 0, width * sizeof(*sums));
+-        for (i = 0; i < factor; ++i)
+-        {
+-            const BYTE *row;
+-
+-            if (src_y + (int)i < 0 || src_y + (int)i >= (int)src_height)
+-                continue;
+-            row = src + (src_y + i) * src_width;
+-            for (x = 0; x < src_width; ++x)
+-                sums[(x + src_x) / factor] += row[x];
+-        }
+-        for (x = 0; x < width; ++x)
+-            dst[y * width + x] = sums[x] / (factor * factor);
++        /* Start over. The pending draws still need the current contents. */
++        d2d_device_context_flush_batch(context);
++        atlas->x = atlas->y = atlas->row_height = 0;
++        SetRectEmpty(&atlas->dirty);
++        if (!++atlas->generation)
++            atlas->generation = 1;
+     }
+ 
+-    bitmap_desc.pixelFormat.format = DXGI_FORMAT_A8_UNORM;
+-    bitmap_desc.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+-    bitmap_desc.dpiX = context->desc.dpiX;
+-    bitmap_desc.dpiY = context->desc.dpiY;
+-    d2d_size_set(&size_u, width, height);
+-    if (SUCCEEDED(hr = d2d_device_context_CreateBitmap(&context->ID2D1DeviceContext6_iface,
+-            size_u, dst, width, &bitmap_desc, &entry->bitmap)))
+-        *size = width * height;
++    for (y = 0; y < height; ++y)
++        memcpy(atlas->data + (atlas->y + y) * D2D_GLYPH_ATLAS_SIZE + atlas->x, entry->coverage + y * width, width);
++    SetRect(&rect, atlas->x, atlas->y, atlas->x + width, atlas->y + height);
++    UnionRect(&atlas->dirty, &atlas->dirty, &rect);
++
++    entry->atlas_x = atlas->x;
++    entry->atlas_y = atlas->y;
++    entry->atlas_generation = atlas->generation;
++    atlas->x += width;
++    atlas->row_height = max(atlas->row_height, height);
+ 
+-release:
+-    IDWriteGlyphRunAnalysis_Release(analysis);
+-done:
+-    free(sums);
+-    free(dst);
+-    free(src);
+-    free(advances);
+-    free(offsets);
+-    return hr;
++    return TRUE;
+ }
+ 
+ static HRESULT d2d_device_context_draw_scaled_glyph_run(struct d2d_device_context *context,
+@@ -1697,7 +2530,9 @@
+     const D2D1_MATRIX_3X2_F *t = &context->drawing_state.transform;
+     ID2D1RectangleGeometry *geometry;
+     struct d2d_glyph_run_entry *entry;
++    D2D1_BITMAP_PROPERTIES bitmap_desc;
+     D2D1_BRUSH_PROPERTIES brush_desc;
++    D2D1_SIZE_U bitmap_size;
+     ID2D1BitmapBrush *opacity_brush;
+     float scale_x, scale_y, x, y;
+     unsigned int sub_x, sub_y;
+@@ -1741,7 +2576,7 @@
+         d2d_glyph_run_cache_add(&context->glyph_run_cache, entry, size);
+     }
+ 
+-    if (!entry->bitmap)
++    if (!entry->coverage)
+         return S_OK;
+ 
+     d2d_rect_set(&rect, (origin_x + entry->bounds.left) / scale_x, (origin_y + entry->bounds.top) / scale_y,
+@@ -1750,6 +2585,24 @@
+             || rect.top * scale_y >= context->pixel_size.height)
+         return S_OK;
+ 
++    if (d2d_device_context_can_batch(context, unsafe_impl_from_ID2D1Brush(brush)) && d2d_glyph_atlas_add(context, entry)
++            && d2d_device_context_batch_glyphs(context, origin_x + entry->bounds.left, origin_y + entry->bounds.top,
++            entry->bounds.right - entry->bounds.left, entry->bounds.bottom - entry->bounds.top,
++            entry->atlas_x, entry->atlas_y, unsafe_impl_from_ID2D1Brush(brush)))
++        return S_OK;
++
++    if (!entry->bitmap)
++    {
++        bitmap_desc.pixelFormat.format = DXGI_FORMAT_A8_UNORM;
++        bitmap_desc.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
++        bitmap_desc.dpiX = context->desc.dpiX;
++        bitmap_desc.dpiY = context->desc.dpiY;
++        d2d_size_set(&bitmap_size, entry->bounds.right - entry->bounds.left, entry->bounds.bottom - entry->bounds.top);
++        if (FAILED(hr = d2d_device_context_CreateBitmap(&context->ID2D1DeviceContext6_iface, bitmap_size,
++                entry->coverage, bitmap_size.width, &bitmap_desc, &entry->bitmap)))
++            return hr;
++    }
++
+     brush_desc.opacity = 1.0f;
+     brush_desc.transform = identity;
+     brush_desc.transform._31 = rect.left;
+@@ -2263,6 +3116,7 @@
+ 
+     FIXME("iface %p, tag1 %p, tag2 %p stub!\n", iface, tag1, tag2);
+ 
++    d2d_device_context_flush_batch(context);
+     d2d_device_context_deactivate(context);
+ 
+     if (context->ops && context->ops->device_context_present)
+@@ -2473,6 +3327,7 @@
+ 
+     TRACE("iface %p, tag1 %p, tag2 %p.\n", iface, tag1, tag2);
+ 
++    d2d_device_context_flush_batch(context);
+     context->drawing = FALSE;
+     d2d_device_context_deactivate(context);
+ 
+@@ -2974,6 +3829,8 @@
+ 
+     TRACE("iface %p, target %p.\n", iface, target);
+ 
++    d2d_device_context_flush_batch(context);
++
+     if (!target)
+     {
+         d2d_device_context_reset_target(context);
+@@ -4061,6 +4918,8 @@
+     ID3D11Resource *resource;
+     HRESULT hr;
+ 
++    d2d_device_context_flush_batch(context);
++
+     if (context->target.type != D2D_TARGET_BITMAP)
+     {
+         FIXME("Unimplemented for target type %u.\n", context->target.type);
+@@ -4613,6 +5472,100 @@
+     "\n"
+     "    return colour;\n"
+     "}\n";
++/* The transforms and the colour are applied on the CPU, so that draws can be merged. */
++static const char batch_vs_code[] =
++    "float4 scale;\n"
++    "\n"
++    "struct vertex\n"
++    "{\n"
++    "    float2 position : POSITION;\n"
++    "    float2 texcoord : TEXCOORD;\n"
++    "    float4 colour : COLOR;\n"
++    "    float2 side : SIDE;\n"
++    "    float4 stroke_transform : STROKE_TRANSFORM;\n"
++    "    uint type : TYPE;\n"
++    "};\n"
++    "\n"
++    "struct output\n"
++    "{\n"
++    "    float2 texcoord : TEXCOORD;\n"
++    "    nointerpolation float4 colour : COLOR;\n"
++    "    nointerpolation float2 side : SIDE;\n"
++    "    nointerpolation float4 stroke_transform : STROKE_TRANSFORM;\n"
++    "    nointerpolation uint type : TYPE;\n"
++    "    float4 position : SV_POSITION;\n"
++    "};\n"
++    "\n"
++    "void main(struct vertex i, out struct output o)\n"
++    "{\n"
++    "    o.texcoord = i.texcoord;\n"
++    "    o.colour = i.colour;\n"
++    "    o.side = i.side;\n"
++    "    o.stroke_transform = i.stroke_transform;\n"
++    "    o.type = i.type;\n"
++    "    o.position = float4(i.position * scale.xy + float2(-1.0f, 1.0f), 0.0f, 1.0f);\n"
++    "}\n";
++/* See "shape_ps_code" for the evaluation of the curves. */
++static const char batch_ps_code[] =
++    "#define TYPE_PLAIN          0\n"
++    "#define TYPE_GLYPHS         1\n"
++    "#define TYPE_BEZIER         2\n"
++    "#define TYPE_ARC            3\n"
++    "#define TYPE_BEZIER_OUTLINE 4\n"
++    "#define TYPE_ARC_OUTLINE    5\n"
++    "\n"
++    "Texture2D atlas;\n"
++    "\n"
++    "struct input\n"
++    "{\n"
++    "    float2 texcoord : TEXCOORD;\n"
++    "    nointerpolation float4 colour : COLOR;\n"
++    "    nointerpolation float2 side : SIDE;\n"
++    "    nointerpolation float4 stroke_transform : STROKE_TRANSFORM;\n"
++    "    nointerpolation uint type : TYPE;\n"
++    "};\n"
++    "\n"
++    "float4 main(struct input i) : SV_Target\n"
++    "{\n"
++    "    float2 uv, du, dv, df;\n"
++    "    float4 colour;\n"
++    "    float f;\n"
++    "\n"
++    "    uv = i.texcoord;\n"
++    "    colour = i.colour;\n"
++    "    du = float2(ddx(uv.x), ddy(uv.x));\n"
++    "    dv = float2(ddx(uv.y), ddy(uv.y));\n"
++    "\n"
++    "    if (i.type == TYPE_GLYPHS)\n"
++    "    {\n"
++    "        colour *= atlas.Load(int3(uv, 0)).a;\n"
++    "    }\n"
++    "    else if (i.type == TYPE_BEZIER)\n"
++    "    {\n"
++    "        clip((uv.x * uv.x - uv.y) * i.side.x);\n"
++    "    }\n"
++    "    else if (i.type == TYPE_ARC)\n"
++    "    {\n"
++    "        clip((uv.x * uv.x + uv.y * uv.y - 1.0f) * i.side.x);\n"
++    "    }\n"
++    "    else if (i.type >= TYPE_BEZIER_OUTLINE)\n"
++    "    {\n"
++    "        if (i.type == TYPE_BEZIER_OUTLINE)\n"
++    "        {\n"
++    "            df = 2.0f * uv.x * du - dv;\n"
++    "            f = uv.x * uv.x - uv.y;\n"
++    "        }\n"
++    "        else\n"
++    "        {\n"
++    "            df = 2.0f * uv.x * du + 2.0f * uv.y * dv;\n"
++    "            f = uv.x * uv.x + uv.y * uv.y - 1.0f;\n"
++    "        }\n"
++    "        clip(dot(df, i.side));\n"
++    "        clip(length(float2(dot(i.stroke_transform.xy, df), dot(i.stroke_transform.zw, df))) - abs(f));\n"
++    "    }\n"
++    "\n"
++    "    return colour;\n"
++    "}\n";
+ static const struct shape_info
+ {
+     enum d2d_shape_type shape_type;
+@@ -4667,6 +5620,7 @@
+     render_target->IDWriteTextRenderer_iface.lpVtbl = &d2d_text_renderer_vtbl;
+     render_target->IUnknown_iface.lpVtbl = &d2d_device_context_inner_unknown_vtbl;
+     d2d_glyph_run_cache_init(&render_target->glyph_run_cache);
++    d2d_glyph_run_cache_init(&render_target->glyph_cache);
+     render_target->refcount = 1;
+     ID2D1Device1_GetFactory((ID2D1Device1 *)&device->ID2D1Device6_iface, &render_target->factory);
+     render_target->device = device;
+@@ -4988,6 +5942,10 @@
+         }
+         if (device->precompiled_shape_ps)
+             ID3D10Blob_Release(device->precompiled_shape_ps);
++        if (device->precompiled_batch_vs)
++            ID3D10Blob_Release(device->precompiled_batch_vs);
++        if (device->precompiled_batch_ps)
++            ID3D10Blob_Release(device->precompiled_batch_ps);
+         free(device);
+     }
+ 
+@@ -5245,6 +6203,13 @@
+     }
+     device->precompiled_shape_ps = compiled;
+ 
++    if (FAILED(hr = D3DCompile(batch_vs_code, sizeof(batch_vs_code) - 1, "batch_vs", NULL, NULL,
++            "main", "vs_4_0", 0, 0, &device->precompiled_batch_vs, NULL)))
++        WARN("Failed to compile the batch vertex shader, hr %#lx.\n", hr);
++    if (FAILED(hr = D3DCompile(batch_ps_code, sizeof(batch_ps_code) - 1, "batch_ps", NULL, NULL,
++            "main", "ps_4_0", 0, 0, &device->precompiled_batch_ps, NULL)))
++        WARN("Failed to compile the batch pixel shader, hr %#lx.\n", hr);
++
+     return S_OK;
+ }
+ 

@@ -10,11 +10,11 @@ set -euo pipefail
 HERE="${ALTIUM_WINE_HOME:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")}"   # set by the Flatpak only
 export ALTIUM_WINE_HOME="$HERE"
 
-RUNTIME=altium-wine-runtime-11.23-2-x86_64.tar.zst
+RUNTIME=altium-wine-runtime-11.23-3-x86_64.tar.zst
 # Every version is fixed here, so that the setup keeps working without updates. This release also holds copies of
 # DXVK and winetricks, used when the original address is gone. Microsoft's files may not be copied there.
-RELEASE=https://github.com/MrCloudy2/altium-wine/releases/download/v1.0
-RUNTIME_SHA=bf295fed00f3a17a7340ebab3a5db4dd92ca8e0b5cd4f9a4978b4480a088517b
+RELEASE=https://github.com/MrCloudy2/altium-wine/releases/download/v2.0
+RUNTIME_SHA=cb90a74b3b698f339fabf0e39ecb09d3aa0d3f2bd8b0153d025ddfb172764a0e
 DXVK_URL=https://github.com/doitsujin/dxvk/releases/download/v3.2/dxvk-3.2.tar.gz
 DXVK_SHA=17449ed21602377971289eb2984750699825ac1bac3bbfa2426b2bba0f355692
 WINETRICKS_URL=https://raw.githubusercontent.com/Winetricks/winetricks/20260125/src/winetricks
@@ -71,6 +71,7 @@ report() {
             xorg-x11-server-Xwayland glibc winetricks 2>/dev/null | grep '^package: ' || true
         echo "selinux: $(getenforce 2>/dev/null || echo unknown)"
     fi
+    [ ! -s "$PREFIX/.renderer" ] || echo "renderer: $(cut -d' ' -f2 "$PREFIX/.renderer")"
     if command -v vulkaninfo >/dev/null; then
         vulkaninfo --summary 2>/dev/null | grep -E 'deviceName|driverInfo|apiVersion' | sed 's/^[ \t]*/vulkan: /' || true
     else

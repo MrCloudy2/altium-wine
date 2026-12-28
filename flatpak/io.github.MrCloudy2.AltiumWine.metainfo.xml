@@ -10,5 +10,5 @@
   <url type="homepage">https://github.com/MrCloudy2/altium-wine</url>
   <developer id="io.github.mrcloudy2"><name>MrCloudy2</name></developer>
   <content_rating type="oars-1.1"/>
-  <releases><release version="1.0" date="2026-12-28"/></releases>
+  <releases><release version="2.0" date="2026-12-28"/><release version="1.0" date="2026-12-28"/></releases>
 </component>

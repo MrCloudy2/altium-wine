@@ -1,0 +1,189 @@
+ntdll: map libraries with unaligned sections from an aligned copy
+
+Many libraries have sections that are aligned to 512 bytes in the file. They cannot be mapped, so every process read them
+into private memory (about 700 MB for Altium). If the folder $WINEPREFIX/image-cache exists, a page-aligned copy is kept
+there and mapped instead. On any problem the file is read as before. The folder can be deleted at any time.
+
+--- a/dlls/ntdll/unix/virtual.c	2026-12-28 19:41:23.021535781 +0100
++++ b/dlls/ntdll/unix/virtual.c	2026-12-28 19:41:34.599483170 +0100
+@@ -2877,6 +2877,139 @@
+ }
+ 
+ 
++/* Sections that are not page-aligned in the file can not be mapped, and reading them makes private copies of all
++ * their pages. When the prefix has a directory "image-cache", a copy of such files with aligned sections is kept there,
++ * and mapped instead. Its layout is the one of the image in memory, with this header in the place of the PE header. */
++
++struct image_cache_header
++{
++    char      magic[16];
++    ULONGLONG size, inode;  /* not the device: its number may change with every boot */
++    LONGLONG  mtime, mtime_nsec, ctime, ctime_nsec;
++    ULONGLONG total_size;
++};
++
++/* smaller files are not worth it */
++#define IMAGE_CACHE_MIN_SIZE 0x40000
++
++static void get_image_section_range( const IMAGE_SECTION_HEADER *sec, SIZE_T align_mask,
++                                     SIZE_T *file_start, SIZE_T *file_size )
++{
++    SIZE_T map_size = ROUND_SIZE( 0, sec->Misc.VirtualSize ? sec->Misc.VirtualSize : sec->SizeOfRawData, align_mask );
++
++    *file_start = sec->PointerToRawData & ~(SIZE_T)0x1ff;
++    *file_size = min( map_size, ROUND_SIZE( sec->PointerToRawData, sec->SizeOfRawData, 0x1ff ));
++    if (!sec->PointerToRawData) *file_size = 0;
++}
++
++static BOOL is_image_section_cached( const IMAGE_SECTION_HEADER *sec, SIZE_T file_start, SIZE_T file_size )
++{
++    if ((sec->Characteristics & IMAGE_SCN_MEM_SHARED) && (sec->Characteristics & IMAGE_SCN_MEM_WRITE)) return FALSE;
++    return file_size && (file_start & host_page_mask) && !(sec->VirtualAddress & host_page_mask);
++}
++
++static BOOL write_image_cache( int cache_fd, int fd, const struct image_cache_header *header,
++                               const IMAGE_SECTION_HEADER *sec, unsigned int count, SIZE_T align_mask )
++{
++    static const size_t buffer_size = 0x100000;
++    SIZE_T file_start, file_size, pos;
++    unsigned int i;
++    char *buffer;
++
++    if (ftruncate( cache_fd, header->total_size ) == -1) return FALSE;
++    if (!(buffer = malloc( buffer_size ))) return FALSE;
++
++    for (i = 0; i < count; i++)
++    {
++        get_image_section_range( &sec[i], align_mask, &file_start, &file_size );
++        if (!is_image_section_cached( &sec[i], file_start, file_size )) continue;
++        for (pos = 0; pos < file_size; )
++        {
++            ssize_t ret = pread( fd, buffer, min( buffer_size, file_size - pos ), file_start + pos );
++
++            if (!ret) break;  /* a partial sector at the end of the file */
++            if (ret < 0 || pwrite( cache_fd, buffer, ret, sec[i].VirtualAddress + pos ) != ret)
++            {
++                free( buffer );
++                return FALSE;
++            }
++            pos += ret;
++        }
++    }
++    free( buffer );
++    /* the header must not get to the disk before the data */
++    return !fdatasync( cache_fd ) && pwrite( cache_fd, header, sizeof(*header), 0 ) == sizeof(*header);
++}
++
++/* returns the file descriptor of the copy with aligned sections, or -1 */
++static int open_image_cache( const UNICODE_STRING *nt_name, int fd, const struct stat *st,
++                             const IMAGE_SECTION_HEADER *sec, unsigned int count, SIZE_T align_mask,
++                             SIZE_T total_size )
++{
++    static int cache_dir = -2;
++    struct image_cache_header header = { "wine image cach" }, current;
++    SIZE_T file_start, file_size, cached_size = 0;
++    ULONGLONG hash = 0xcbf29ce484222325;
++    char name[32], tmp[64];
++    unsigned int i;
++    int cache_fd;
++
++    if (cache_dir == -1) return -1;
++
++    for (i = 0; i < count; i++)
++    {
++        /* invalid files are left to the caller */
++        if (sec[i].VirtualAddress > total_size || sec[i].PointerToRawData >= st->st_size) return -1;
++        get_image_section_range( &sec[i], align_mask, &file_start, &file_size );
++        if (file_size > total_size - sec[i].VirtualAddress) return -1;
++        if (is_image_section_cached( &sec[i], file_start, file_size )) cached_size += file_size;
++    }
++    if (cached_size < IMAGE_CACHE_MIN_SIZE) return -1;
++
++    if (cache_dir == -2)
++    {
++        char *path;
++
++        if (asprintf( &path, "%s/image-cache", config_dir ) == -1) return -1;
++        cache_dir = open( path, O_RDONLY | O_DIRECTORY | O_CLOEXEC );
++        free( path );
++        if (cache_dir == -1) return -1;
++    }
++
++    header.size       = st->st_size;
++    header.inode      = st->st_ino;
++    header.mtime      = st->st_mtim.tv_sec;
++    header.mtime_nsec = st->st_mtim.tv_nsec;
++    header.ctime      = st->st_ctim.tv_sec;
++    header.ctime_nsec = st->st_ctim.tv_nsec;
++    header.total_size = ROUND_SIZE( 0, total_size, host_page_mask );
++
++    /* the name only depends on the path, for a new version of a file to replace the old copy */
++    for (i = 0; i < nt_name->Length / sizeof(WCHAR); i++)
++        hash = (hash ^ ntdll_towlower( nt_name->Buffer[i] )) * 0x100000001b3;
++    snprintf( name, sizeof(name), "%016llx", (unsigned long long)hash );
++
++    if ((cache_fd = openat( cache_dir, name, O_RDONLY | O_CLOEXEC )) != -1)
++    {
++        if (pread( cache_fd, &current, sizeof(current), 0 ) == sizeof(current) &&
++            !memcmp( &current, &header, sizeof(header) ))
++            return cache_fd;
++        close( cache_fd );
++    }
++
++    snprintf( tmp, sizeof(tmp), "%s.%u.tmp", name, (unsigned int)getpid() );
++    if ((cache_fd = openat( cache_dir, tmp, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0777 )) == -1) return -1;
++    if (write_image_cache( cache_fd, fd, &header, sec, count, align_mask ) &&
++        !renameat( cache_dir, tmp, cache_dir, name ))
++        return cache_fd;
++
++    WARN( "failed to cache %s, %s\n", debugstr_us(nt_name), strerror(errno) );
++    unlinkat( cache_dir, tmp, 0 );
++    close( cache_fd );
++    return -1;
++}
++
++
+ /***********************************************************************
+  *           map_image_into_view
+  *
+@@ -2900,6 +3033,7 @@
+     SIZE_T header_size, header_map_size, total_size = view->size;
+     SIZE_T align_mask = max( image_info->alignment - 1, page_mask );
+     INT_PTR delta;
++    int cache_fd = -1;
+ 
+     TRACE_(module)( "mapping PE file %s at %p-%p\n", debugstr_us(nt_name), ptr, ptr + total_size );
+ 
+@@ -2957,6 +3091,9 @@
+     }
+ 
+ 
++    if (!removable)
++        cache_fd = open_image_cache( nt_name, fd, &st, sec, nt->FileHeader.NumberOfSections, align_mask, total_size );
++
+     /* map all the sections */
+ 
+     for (i = pos = 0; i < nt->FileHeader.NumberOfSections; i++)
+@@ -3024,7 +3161,13 @@
+          *       fall back to read(), so we don't need to check anything here.
+          */
+         end = file_start + file_size;
+-        if (sec[i].PointerToRawData >= st.st_size ||
++        if (cache_fd != -1 && is_image_section_cached( &sec[i], file_start, file_size ))
++        {
++            if (map_file_into_view( view, cache_fd, sec[i].VirtualAddress, file_size, sec[i].VirtualAddress,
++                                    VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY, FALSE ) != STATUS_SUCCESS)
++                goto done;
++        }
++        else if (sec[i].PointerToRawData >= st.st_size ||
+             end > ((st.st_size + sector_align) & ~sector_align) ||
+             end < file_start ||
+             map_file_into_view( view, fd, sec[i].VirtualAddress, file_size, file_start,
+@@ -3119,6 +3262,7 @@
+     status = STATUS_SUCCESS;
+ 
+ done:
++    if (cache_fd != -1) close( cache_fd );
+     free( sections );
+     return status;
+ }

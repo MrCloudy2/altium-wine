@@ -9,13 +9,13 @@ git switch main
 git pull
 ./setup.sh
 ```
-Problems with the newest state? Go back to the last release with `git checkout v1.0`, then `./setup.sh`.
+Problems with the newest state? Go back to the last release with `git checkout v2.0`, then `./setup.sh`.
 For the way back to the newest state use the commands above.
 
 ## Before you start
 - Check the graphics driver: `vulkaninfo --summary | grep -E 'deviceName|driverName'` (package `vulkan-tools`).
   AMD should show `radv`, NVIDIA `NVIDIA`, Intel `Intel open-source Mesa driver`. Only `llvmpipe` means that no
-  driver is installed: on Arch `vulkan-radeon`, `vulkan-intel` or `nvidia-utils`, on Fedora `mesa-vulkan-drivers`.
+  Vulkan driver is installed: on Arch `vulkan-radeon`, `vulkan-intel` or `nvidia-utils`, on Fedora `mesa-vulkan-drivers`.
 - Use a **copy** of a project.
 
 ## What to try
@@ -63,6 +63,8 @@ or your projects.
 | Arch | AMD RX 9070 | installs and runs, 2D and 3D editing smooth; closing with X could hang (before 1.0) |
 | Fedora 45 | container | whole setup up to the Altium installer |
 | Flatpak on CachyOS | NVIDIA RTX 3060 | first start, Altium in 2D and 3D, speed |
+| CachyOS on a 2012 laptop | AMD Radeon HD 7550M (OpenGL) | Wine and its drawing tests; not Altium itself |
+| CachyOS | Intel UHD (i9-11900) | schematic and 3D, Vulkan and OpenGL |
 | Ubuntu 26.04, openSUSE Tumbleweed | container | building Wine |
 
 Speed compared with Windows on the same PC: see the [README](README.md#speed-compared-with-windows).
