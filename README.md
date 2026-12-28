@@ -42,7 +42,7 @@ Drawbacks compared to the setup script:
 - It can read your home folder and drives under `/mnt`, `/media` and `/run/media`. For other places:
   `flatpak override --user --filesystem=/your/folder io.github.MrCloudy2.AltiumWine`
 
-Speed is no drawback: with version 1.0 it was the same as with the setup script.
+Speed is no drawback: it uses the same Wine as the setup script.
 
 ### Setup script for Arch and Fedora
 1. Download the Altium Designer installer from altium.com and leave it in your `Downloads` folder.
@@ -131,33 +131,32 @@ distribution, build it yourself.
 
 ## Speed compared with Windows
 Measured on the same PC (i9-11900, RTX 3060, 2560x1440) with the same [test program](benchmark/README.md).
-**In short:** large schematics are faster than on Windows since version 2.0, and boards are about a tenth slower. Windows is still
+**In short:** large schematics are faster than on Windows, and boards are about a tenth slower. Windows is still
 ahead at opening files by double-click (half the time), it starts faster and needs less memory.
 
-| Test | Linux, 2.0 | Linux, 1.0 | Windows |
-|---|---|---|---|
-| Start Altium until ready | 13.0 s | 14.5 s | 10.0 s |
-| Close Altium with X | 2.6 s | 2.8 s | 1.9 s |
-| Open the Preferences | 0.2 s | 0.2 s | 0.4 s |
-| Open a schematic by double-click | 4.1 s | 4.2 s | 2.0 s |
-| Schematic, pan | 162 fps | 161 fps | 171 fps |
-| **Large schematic, pan** | **102 fps** | 41 fps | 56 fps |
-| **Large schematic, zoom** | **79 fps** | 28 fps | 62 fps |
-| Open a small board (ODrive) | 8.5 s | 8.5 s | 6.5 s |
-| Small board 2D, pan | 154 fps | 148 fps | 160 fps |
-| Small board 3D, rotate | 154 fps | 158 fps | 174 fps |
-| Large schematic, reaction to one zoom step | 37 ms | 37 ms | 23 ms |
-| 3D cursor, delay | 17 ms | 21 ms | 18 ms |
-| Open a large board (AFCKU, 70 MB) | 38.2 s | 37.9 s | 32.0 s |
-| Large board 2D, pan | 70 fps | 71 fps | 79 fps |
-| Large board 3D, rotate | 65 fps | 65 fps | 70 fps |
-| Memory after the start | 1.4 GB | 1.7 GB | 0.9 GB |
-| Memory with the large board | 5.0 GB | 5.3 GB | 3.4 GB |
+| Test | Linux | Windows |
+|---|---|---|
+| Start Altium until ready | 13.0 s | 10.0 s |
+| Close Altium with X | 2.6 s | 1.9 s |
+| Open the Preferences | 0.2 s | 0.4 s |
+| Open a schematic by double-click | 4.1 s | 2.0 s |
+| Schematic, pan | 162 fps | 171 fps |
+| **Large schematic, pan** | **102 fps** | 56 fps |
+| **Large schematic, zoom** | **79 fps** | 62 fps |
+| Open a small board (ODrive) | 8.5 s | 6.5 s |
+| Small board 2D, pan | 154 fps | 160 fps |
+| Small board 3D, rotate | 154 fps | 174 fps |
+| Large schematic, reaction to one zoom step | 37 ms | 23 ms |
+| 3D cursor, delay | 17 ms | 18 ms |
+| Open a large board (AFCKU, 70 MB) | 38.2 s | 32.0 s |
+| Large board 2D, pan | 70 fps | 79 fps |
+| Large board 3D, rotate | 65 fps | 70 fps |
+| Memory after the start | 1.4 GB | 0.9 GB |
+| Memory with the large board | 5.0 GB | 3.4 GB |
 
-Middle value of 3 runs each, 28 December 2026. Both Linux versions ran in turns on a hidden display of the same size, Windows on
-its normal desktop; on the normal Linux desktop 3D was a few percent faster than on the hidden one. All values:
-[2.0 and 1.0](notes/2026-12-28-speed-memory-old-pcs.md), [1.0 and Windows](notes/2026-12-28-windows-comparison.md).
-On a simulated slow PC (2 cores, 6 GB, Intel graphics) the large schematic went from 16 to 61 fps when panning and from 5 to 49 when zooming.
+Middle value of 3 runs each, 28 December 2026. Linux ran on a hidden display of the same size, Windows on its normal desktop.
+All values: [notes](notes/2026-12-28-speed-memory-old-pcs.md). On a simulated slow PC (2 cores, 6 GB, Intel graphics) the large
+schematic runs at 61 fps when panning and 49 fps when zooming.
 
 ## Something does not work?
 [TESTING.md](TESTING.md) says where the logs are, what to try and how to report it. Reports from other graphics
