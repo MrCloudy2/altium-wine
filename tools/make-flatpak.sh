@@ -12,7 +12,7 @@ SIGN="${ALTIUM_WINE_SIGN:-$HOME/.config/altium-wine-signing}"; REPO="${ALTIUM_WI
 URL="${ALTIUM_WINE_URL:-https://mrcloudy2.github.io/altium-wine-flatpak}"
 if [ "${1:-}" = --new-key ]; then
     [ ! -e "$SIGN" ] || { echo "$SIGN exists already" >&2; exit 1; }
-    mkdir -m700 -p "$SIGN"
+    mkdir -p "$SIGN"; chmod 700 "$SIGN"
     exec gpg --homedir "$SIGN" --batch --passphrase '' --quick-gen-key "altium-wine Flatpak repository" ed25519 sign never
 fi
 KEY="$(gpg --homedir "$SIGN" --list-secret-keys --with-colons 2>/dev/null | awk -F: '/^fpr/ {print $10; exit}')"
@@ -70,4 +70,8 @@ IsRuntime=false
 GPGKey=$(base64 -w0 <"$tmp/key.gpg")
 REF
 echo '<!doctype html><title>altium-wine</title><a href="https://github.com/MrCloudy2/altium-wine">altium-wine</a>' >"$out/site/index.html"
+cat >"$out/site/README.md" <<'MD'
+The Flatpak repository of [altium-wine](https://github.com/MrCloudy2/altium-wine). Installed copies update from here.
+Contains no Altium software. Licence and source code: see the main repository.
+MD
 cd "$out"; sha256sum altium-wine-x86_64.flatpak; du -sh site; find site -size +95M
