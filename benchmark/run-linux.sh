@@ -25,6 +25,8 @@ info memory "$(awk '/MemTotal/{printf "%.0f GB", $2/1048576}' /proc/meminfo)"
 info gpu "$( (nvidia-smi --query-gpu=name,driver_version --format=csv,noheader || lspci | sed -n 's/.*VGA[^:]*: //p') 2>/dev/null | head -2)"
 info os "$(. /etc/os-release; echo "$PRETTY_NAME, kernel $(uname -r), ${XDG_CURRENT_DESKTOP:-?} ${XDG_SESSION_TYPE:-?}")"
 info governor "$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || true)"
+info power "$(powerprofilesctl get 2>/dev/null || true) $(cat /sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference 2>/dev/null || true)"
+info screens "$(cat /sys/class/drm/card*-*/enabled 2>/dev/null | grep -cx enabled || true) on"
 info load_before "$(cut -d' ' -f1-3 /proc/loadavg)"
 info wine "$("$WINE" --version) $(sha256sum "$W/wine-runtime/lib/wine/x86_64-unix/winex11.so" | cut -c1-12)"
 info altium "$(python3 -I - "$WINEPREFIX/drive_c/Program Files/Altium" <<'P'
@@ -41,7 +43,7 @@ for r in $(seq "$RUNS"); do
     "$WINE" 'C:\altbench\altbench.exe' "C:\\altbench\\$SCN" 'C:\altbench\part.csv' linux "$r" >"$C/run.log" 2>&1 </dev/null || echo "run $r ended early"
     [ ! -f "$C/part.csv" ] || { tail -n +2 "$C/part.csv" | tr -d '\r' >>"$OUT"; rm -f "$C/part.csv"; }
     # Is anything of this Wine still alive although Altium is closed?
-    sleep 5; info "left_after_run_$r" "$(for p in $(pgrep -f '\.exe|\.EXE' || true); do tr '\0' '\n' <"/proc/$p/environ" 2>/dev/null | grep -qxF "WINEPREFIX=$WINEPREFIX" && cat "/proc/$p/comm" || true; done | sort | uniq -c | tr -s ' ')"
+    sleep 5; info "left_after_run_$r" "$(for p in $(pgrep -f '\.exe|\.EXE' || true); do tr '\0' '\n' 2>/dev/null <"/proc/$p/environ" | grep -qxF "WINEPREFIX=$WINEPREFIX" && cat "/proc/$p/comm" || true; done | sort | uniq -c | tr -s ' ')"
     "$WINESERVER" -k || true   # same clean start for every run; Altium is closed by now
     [ ! -f "$C/stop" ] || { echo "stopped"; break; }
 done
