@@ -110,32 +110,37 @@ distribution, build it yourself.
 
 ## Known limits
 - Not tested: Intel graphics, several monitors, output jobs (compare Gerber files before you order boards).
-- Routing in 2D can lag on boards with large polygons. Hiding the polygons helps.
-- Very large boards (70 MB) take about half a minute to open.
+- Slower than on Windows: opening schematics and zooming large ones; more memory ([numbers](#speed-compared-with-windows)).
+- The same on Windows: routing near large polygons lags (hiding the polygons helps), very large boards (70 MB) take about
+  half a minute to open, and a panel edge moves only when you release the mouse.
 - The heads-up display has an opaque background.
 - After clicking inside the Home page, Escape does not close an open menu. A click elsewhere in Altium does.
 
 ## Speed compared with Windows
 Measured on the same PC (i9-11900, RTX 3060, 2560x1440 at 180 Hz) with the same [test program](benchmark/README.md).
-**The Windows numbers are not measured yet** and will be added here.
+**In short:** working on boards is about as fast as on Windows. Schematics are where Windows is ahead: they open in half the
+time and zoom twice as fast on large sheets. Altium also needs about 1.5 times the memory here and starts a bit slower.
 
 | Test | Linux, `setup.sh` | Linux, Flatpak | Windows |
 |---|---|---|---|
-| Start Altium until ready | 12.7 s | 13.6 s | not measured yet |
-| Close Altium with X | 2.7 s | 2.7 s | not measured yet |
-| Open the Preferences | 0.2 s | 0.2 s | not measured yet |
-| Schematic, pan | 161 fps | 157 fps | not measured yet |
-| Large schematic, pan | 42 fps | 42 fps | not measured yet |
-| Open a small board (ODrive) | 8.2 s | 7.9 s | not measured yet |
-| Small board 2D, pan | 154 fps | 158 fps | not measured yet |
-| Small board 3D, rotate | 157 fps | 177 fps | not measured yet |
-| 3D cursor, delay | 19 ms | 16 ms | not measured yet |
-| Open a large board (AFCKU, 70 MB) | 36.4 s | 37.0 s | not measured yet |
-| Large board 2D, pan | 74 fps | 77 fps | not measured yet |
-| Large board 3D, rotate | 68 fps | 67 fps | not measured yet |
-| Memory with the large board | 5.2 GB | 5.2 GB | not measured yet |
+| Start Altium until ready | 12.7 s | 13.6 s | 10.0 s |
+| Close Altium with X | 2.7 s | 2.7 s | 1.9 s |
+| Open the Preferences | 0.2 s | 0.2 s | 0.4 s |
+| Open a schematic | 3.8 s | 3.9 s | 2.0 s |
+| Schematic, pan | 161 fps | 157 fps | 171 fps |
+| Large schematic, pan | 42 fps | 42 fps | 56 fps |
+| Large schematic, zoom | 29 fps | 29 fps | 62 fps |
+| Open a small board (ODrive) | 8.2 s | 7.9 s | 6.5 s |
+| Small board 2D, pan | 154 fps | 158 fps | 160 fps |
+| Small board 3D, rotate | 157 fps | 177 fps | 174 fps |
+| 3D cursor, delay | 19 ms | 16 ms | 18 ms |
+| Open a large board (AFCKU, 70 MB) | 36.4 s | 37.0 s | 32.0 s |
+| Large board 2D, pan | 74 fps | 77 fps | 79 fps |
+| Large board 3D, rotate | 68 fps | 67 fps | 70 fps |
+| Memory with the large board | 5.2 GB | 5.2 GB | 3.3 GB |
 
-Middle value of 3 runs (`setup.sh`) and 2 runs (Flatpak), 28 December 2026.
+Middle value of 3 runs (Windows 11 and `setup.sh`) and 2 runs (Flatpak), 28 December 2026. Windows used the High
+performance power plan, Linux its normal setting. All values: [comparison](notes/2026-12-28-windows-comparison.md).
 
 ## Something does not work?
 [TESTING.md](TESTING.md) says where the logs are, what to try and how to report it. Reports from other graphics

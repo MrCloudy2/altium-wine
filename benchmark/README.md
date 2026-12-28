@@ -3,8 +3,8 @@
 The same program (`altbench.cs`) runs on both systems, uses Altium like a person with mouse and keyboard and
 measures what really appears on the screen. `AltBench.pas` runs inside Altium and times single commands.
 
-State: runs completely on Linux (28 December 2026), about 7 minutes per run. The Windows side has not been tried yet:
-start with `smoke.scn` there and look at the pictures in `C:\altbench\shots`.
+State: runs completely on Linux (28 December 2026), about 7 minutes per run. Complete on Windows 11 too;
+the result is in [notes](../notes/2026-12-28-windows-comparison.md). Start with `smoke.scn` on a new PC.
 
 ## Run
 Linux: `./make-package.sh` (once), then `./run-linux.sh smoke.scn 1`, then `./run-linux.sh full.scn 5`.
@@ -21,8 +21,8 @@ run, because a sleeping screen gives black pictures. It refuses to start when Al
 the test projects in `C:\altbench\work`. To stop, create `C:\altbench\stop`.
 
 ## Same conditions
-Same Altium version, preferences and licence. Same monitor, resolution, refresh rate and 100% scaling. One
-monitor. Real desktop session, not the test display. Plugged in, high performance, nothing else running.
+Same Altium version, preferences and licence. Same monitor, resolution, refresh rate and 100% scaling. The same
+monitors switched on. Real desktop session, not the test display. Plugged in, high performance, nothing else running.
 Altium was opened once before (the first start after an installation is not measured). Three to five runs.
 Also note one start directly after a reboot by hand: the scripts only measure warm starts.
 

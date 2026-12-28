@@ -35,6 +35,12 @@ static class AltBench
     [DllImport("user32.dll")] static extern bool MoveWindow(IntPtr h, int x, int y, int w, int hh, bool repaint);
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool AttachThreadInput(uint from, uint to, bool attach);
+    [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr h);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandleW(string name);
+    [DllImport("kernel32.dll", CharSet = CharSet.Ansi)] static extern IntPtr GetProcAddress(IntPtr module, string name);
+    [DllImport("user32.dll")] static extern bool SystemParametersInfoW(uint action, uint p, out RECT r, uint f);
     [DllImport("user32.dll")] static extern int GetSystemMetrics(int i);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
     [DllImport("user32.dll")] static extern uint GetGuiResources(IntPtr process, uint what);
@@ -160,6 +166,8 @@ static class AltBench
         // a maximized window reaches a few pixels outside of the screen
         int sw = GetSystemMetrics(0), sh = GetSystemMetrics(1);
         r.l = Math.Max(0, r.l); r.t = Math.Max(0, r.t); r.r = Math.Min(sw, r.r); r.b = Math.Min(sh, r.b);
+        RECT wa; // with a taskbar those pixels lie on the taskbar, not outside of the screen
+        if (!Wine && IsZoomed(mainWnd) && SystemParametersInfoW(0x30, 0, out wa, 0)) { r.l = Math.Max(wa.l, r.l); r.t = Math.Max(wa.t, r.t); r.r = Math.Min(wa.r, r.r); r.b = Math.Min(wa.b, r.b); }
         return r;
     }
     static RECT Centre(double part)
@@ -176,6 +184,19 @@ static class AltBench
     }
     static string Title(IntPtr h) { var s = new StringBuilder(300); GetWindowTextW(h, s, 300); return s.ToString(); }
     static bool Responds(uint ms) { IntPtr x; return SendMessageTimeoutW(mainWnd, 0, IntPtr.Zero, IntPtr.Zero, 2, ms, out x) != IntPtr.Zero; }
+    // Windows refuses SetForegroundWindow from a background program; Wine does not. Join the input queue of the
+    // active window first. Last resort: hold Alt, with an unassigned key so that no menu opens.
+    static readonly bool Wine = GetProcAddress(GetModuleHandleW("ntdll.dll"), "wine_get_version") != IntPtr.Zero;
+    static void Activate(IntPtr h, bool alt)
+    {
+        if (Wine) { SetForegroundWindow(h); return; }
+        uint p, me = GetCurrentThreadId(), other = GetWindowThreadProcessId(GetForegroundWindow(), out p);
+        bool joined = other != 0 && other != me && AttachThreadInput(me, other, true);
+        if (alt) Send(K(0x12, false), K(0xE8, false), K(0xE8, true));
+        BringWindowToTop(h); SetForegroundWindow(h);
+        if (alt) Send(K(0x12, true));
+        if (joined) AttachThreadInput(me, other, false);
+    }
     // Never send input to a window that is not Altium.
     static void NeedFocus()
     {
@@ -186,7 +207,7 @@ static class AltBench
         {
             uint p; GetWindowThreadProcessId(GetForegroundWindow(), out p);
             if (p == altium.Id) return;
-            SetForegroundWindow(mainWnd); Thread.Sleep(100);
+            Activate(mainWnd, i >= 5); Thread.Sleep(100);
         }
         throw new Skip("Altium is not the active window");
     }
@@ -350,10 +371,10 @@ static class AltBench
         foreach (var h in Windows())
         {
             RECT r; if (h == mainWnd || !GetWindowRect(h, out r) || r.W < 200 || r.H < 100) continue;
-            SetForegroundWindow(h); Thread.Sleep(100); NeedFocus();
+            Activate(h, false); Thread.Sleep(100); NeedFocus();
             SetCursorPos(r.r - 12, r.t + 10); Thread.Sleep(80); Send(M(2, 0)); Thread.Sleep(40); Send(M(4, 0)); Thread.Sleep(400);
         }
-        SetForegroundWindow(mainWnd); Thread.Sleep(100);
+        Activate(mainWnd, false); Thread.Sleep(100);
     }
 
     static void Start()

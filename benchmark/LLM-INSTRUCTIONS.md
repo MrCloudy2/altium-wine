@@ -1,15 +1,15 @@
 # Instructions for an AI agent on the Windows side
 
 You are on the Windows installation of a PC that also runs Altium Designer on Linux through Wine. Run the same
-benchmark here, so that both can be compared. The Linux results are finished (`linux-baseline\`). The Windows script has
-never been run before, so expect to fix small things in it.
+benchmark here, so that both can be compared. The Linux results are finished (`linux-baseline\`). The Windows script
+has worked on one PC so far, so you may have to fix small things in it.
 
 ## What must be there
 - Altium Designer 26.12.2 (the same version as on Linux), signed in, opened at least once, and now **closed**.
 - .NET Framework 4.x (part of Windows; its `csc.exe` compiles the test program). Nothing needs to be installed.
 - This folder at `C:\altium-benchmark` with `projects\odrive` and `projects\afcku`, and about 2 GB of free space.
 - A normal desktop session on the real screen: no remote desktop, not locked. Main monitor at 2560x1440, 180 Hz and
-  **100% scaling**, the second monitor switched off if possible.
+  **100% scaling**. Leave a second monitor switched on: without it Windows held most drawing at 60 fps.
 - Power plan High performance. No updates, downloads or other programs running.
 
 Check these first and tell the user what is different. Ask before you change a setting, and put it back afterwards.

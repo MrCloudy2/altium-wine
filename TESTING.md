@@ -65,4 +65,4 @@ or your projects.
 | Flatpak on CachyOS | NVIDIA RTX 3060 | first start, Altium in 2D and 3D, speed |
 | Ubuntu 26.04, openSUSE Tumbleweed | container | building Wine |
 
-Speed compared with Windows on the same PC: the [benchmark](benchmark/README.md) is ready, the Windows results are still missing.
+Speed compared with Windows on the same PC: see the [README](README.md#speed-compared-with-windows).
