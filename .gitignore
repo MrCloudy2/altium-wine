@@ -3,6 +3,8 @@
 /*
 !/.gitignore
 !/README.md
+!/TESTING.md
+!/flatpak/
 !/LICENSE
 !/setup.sh
 !/altium.sh
@@ -11,6 +13,10 @@
 !/patches/
 !/tests/
 !/tools/
+!/benchmark/
+/benchmark/projects/
+/benchmark/results/
+/benchmark/*.zip
 /notes/shots/
 /tools/*-orig/
 /tools/startfix/orig/

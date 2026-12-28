@@ -1,0 +1,3 @@
+# Closing with X with only the Home page open. Run it many times: run-linux.sh close.scn 10
+start
+quit

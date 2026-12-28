@@ -1,0 +1,48 @@
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -648,13 +648,34 @@
+     return res;
+ }
+ 
++/* NVIDIA's driver (seen with 620.85.02) breaks when the first device of a process that presented to an X11 window is
++ * destroyed: destroying a large swapchain of any later device then spins forever in vkDestroySwapchainKHR.
++ * Keep the host objects of that first device until the process exits, it is idle by then. */
++static VkInstance kept_host_instance;
++
++static BOOL keep_host_device( struct vulkan_device *device )
++{
++    struct vulkan_physical_device *physical_device = device->physical_device;
++    struct vulkan_instance *instance = physical_device->instance;
++    VkPhysicalDeviceDriverProperties driver = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
++    VkPhysicalDeviceProperties2 props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &driver};
++
++    if (!device->extensions.has_VK_KHR_swapchain) return FALSE;
++    if (instance->p_vkGetPhysicalDeviceProperties2) instance->p_vkGetPhysicalDeviceProperties2( physical_device->host.physical_device, &props );
++    else if (instance->p_vkGetPhysicalDeviceProperties2KHR) instance->p_vkGetPhysicalDeviceProperties2KHR( physical_device->host.physical_device, &props );
++    if (driver.driverID != VK_DRIVER_ID_NVIDIA_PROPRIETARY) return FALSE;
++
++    return !InterlockedCompareExchangePointer( (void **)&kept_host_instance, instance->host.instance, NULL );
++}
++
+ static void win32u_vkDestroyInstance( VkInstance client_instance, const VkAllocationCallbacks *allocator )
+ {
+     struct instance *instance = instance_from_handle( client_instance );
+ 
+     if (!instance) return;
+ 
+-    instance->obj.p_vkDestroyInstance( instance->obj.host.instance, NULL /* allocator */ );
++    if (instance->obj.host.instance != kept_host_instance)
++        instance->obj.p_vkDestroyInstance( instance->obj.host.instance, NULL /* allocator */ );
+     for (int i = 0; i < instance->obj.physical_device_count; i++)
+         vulkan_instance_remove_object( &instance->obj, &instance->obj.physical_devices[i].obj );
+     vulkan_instance_remove_object( &instance->obj, &instance->obj.obj );
+@@ -826,7 +847,8 @@
+ 
+     if (!device) return;
+ 
+-    device->p_vkDestroyDevice( device->host.device, NULL /* pAllocator */ );
++    if (keep_host_device( device )) WARN( "keeping host device %p to work around a driver hang\n", device->host.device );
++    else device->p_vkDestroyDevice( device->host.device, NULL /* pAllocator */ );
+     for (i = 0; i < device->queue_count; i++)
+         instance->p_remove_object( instance, &device->queues[i].obj );
+     instance->p_remove_object( instance, &device->obj );

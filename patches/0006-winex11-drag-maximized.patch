@@ -1,0 +1,39 @@
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -3647,6 +3647,7 @@
+     WPARAM hittest = wparam & 0x0f;
+     int dir;
+     struct x11drv_win_data *data;
++    BOOL maximized;
+ 
+     if (!(data = get_win_data( hwnd )))
+     {
+@@ -3694,7 +3695,11 @@
+         goto failed;
+     }
+ 
+-    if (NtUserGetWindowLongW( hwnd, GWL_STYLE ) & WS_MAXIMIZE) goto failed;
++    /* a maximized window can only be dragged by its caption, the window manager then restores it.
++     * is_fullscreen is also set for maximized windows without a visible taskbar, check the WM state. */
++    maximized = !!(NtUserGetWindowLongW( hwnd, GWL_STYLE ) & WS_MAXIMIZE);
++    if (maximized && ((wparam & 0xfff0) != SC_MOVE || !hittest ||
++                      (data->desired_state.net_wm_state & (1 << NET_WM_STATE_FULLSCREEN)))) goto failed;
+ 
+     if (!is_net_supported( x11drv_atom(_NET_WM_MOVERESIZE) ))
+     {
+@@ -3703,6 +3708,15 @@
+     }
+ 
+     release_win_data( data );
++
++    /* leave plain clicks and double clicks alone, only a real drag restores the window */
++    if (maximized)
++    {
++        POINT pt;
++        NtUserGetCursorPos( &pt );
++        NtUserScreenToClient( hwnd, &pt );
++        if (!NtUserDragDetect( hwnd, pt.x, pt.y )) return 0;
++    }
+     move_resize_window( hwnd, dir, *pos );
+     return 0;
+ 

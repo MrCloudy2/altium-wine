@@ -5,7 +5,7 @@
 # Usage: tools/make-runtime.sh wine-staging-11.23-1-x86_64.pkg.tar.zst OUTDIR   (the .sig must be next to the package)
 set -euo pipefail
 W="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; pkg="$(realpath "$1")"; out="$(realpath "$2")"
-O="$W/build/obj/dlls"; name=altium-wine-runtime-11.23-1-x86_64
+O="$W/build/obj/dlls"; name=altium-wine-runtime-11.23-2-x86_64
 pacman-key --verify "$pkg.sig" "$pkg" >/dev/null 2>&1 || { echo "bad package signature" >&2; exit 1; }
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
 R="$tmp/wine-runtime"; L="$R/lib/wine"; mkdir -p "$tmp/pkg" "$R/lib" "$R/share"
@@ -13,6 +13,7 @@ tar --zstd -xf "$pkg" -C "$tmp/pkg"
 [ "$(sed -n 's/^arch = //p' "$tmp/pkg/.PKGINFO")" = x86_64 ] || { echo "not a generic x86_64 package" >&2; exit 1; }
 cp -a "$tmp/pkg/usr/bin" "$R/"; cp -a "$tmp/pkg/usr/lib/wine" "$R/lib/"; cp -a "$tmp/pkg/usr/share/wine" "$R/share/"
 put() { install -m755 "$O/$1" "$L/$2"; strip --strip-debug "$L/$2"; }
+install -m755 "$W/build/obj/server/wineserver" "$R/bin/wineserver"; strip --strip-debug "$R/bin/wineserver"
 put user32/x86_64-windows/user32.dll x86_64-windows/user32.dll
 put win32u/win32u.so                 x86_64-unix/win32u.so
 put winex11.drv/winex11.so           x86_64-unix/winex11.so
@@ -27,7 +28,7 @@ cp "$W/LICENSE" "$R/"; mkdir "$R/patches"; cp "$W"/patches/000*.patch "$R/patche
 cat >"$R/SOURCE.txt" <<TXT
 Wine 11.23 with wine-staging 11.23, LGPL 2.1 or later (see LICENSE).
 Base: Arch Linux package $(basename "$pkg") (sha256 $(sha256sum "$pkg" | cut -d' ' -f1)).
-Changed by altium-wine (patches/, applied on top of wine-staging): user32.dll, win32u.so, winex11.so, dcomp.dll,
+Changed by altium-wine (patches/, applied on top of wine-staging): wineserver, user32.dll, win32u.so, winex11.so, dcomp.dll,
 dxgi.dll, d2d1.dll (64-bit only). Development tools and import libraries were removed.
 Source: wine-11.23.tar.xz and wine-staging-11.23.tar.gz, attached to the same release as this file.
 Build steps: README.md in https://github.com/MrCloudy2/altium-wine

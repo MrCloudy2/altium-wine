@@ -1,0 +1,42 @@
+#!/bin/bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Starts Altium inside the Flatpak; on the first start it sets up Wine and runs the Altium installer.
+#   altium-wine [FILE...]            start Altium
+#   altium-wine --setup [SETUP.exe]  set up, continue an interrupted setup, or run another Altium installer
+#   altium-wine --report             system details for a report
+set -euo pipefail
+A=/app/share/altium-wine; W="$XDG_DATA_HOME/altium-wine"; export ALTIUM_WINE_HOME="$W"
+X2="$W/prefix/drive_c/Program Files/Altium/AD26/X2.EXE"; T="Altium Designer (Wine)"
+mkdir -p "$W/logs" "$W/downloads"; ln -sfn /app/wine-runtime "$W/wine-runtime"; ln -sfn "$A/tools" "$W/tools"; ln -sfn "$A/env.sh" "$W/env.sh"
+tell() { if [ -t 1 ]; then echo "$*"; else zenity --info --title="$T" --width=460 --text="$*" 2>/dev/null || true; fi; }
+
+case "${1:-}" in
+    --report) exec "$A/setup.sh" --report ;;
+    -h|--help) sed -n '3,6s/^# \{0,1\}//p' "$0"; exit 0 ;;
+esac
+# Every start gets its own sandbox. Two of them on one Windows environment would damage it.
+exec 9>"$W/.lock"
+flock -n 9 || { tell "Altium is already running. Open the file from its File menu, or end a hanging Altium with: flatpak kill $FLATPAK_ID"; exit 1; }
+
+if [ "${1:-}" = --setup ] || [ ! -f "$X2" ]; then
+    installer=(); if [ "${1:-}" = --setup ]; then shift; [ $# = 0 ] || installer=("$1"); set --; fi
+    if [ -t 0 ]; then
+        "$A/setup.sh" "${installer[@]}"
+    else
+        if [ ! -f "$X2" ] && [ ${#installer[@]} = 0 ] && ! "$A/setup.sh" --find-installer >/dev/null; then
+            zenity --question --title="$T" --width=460 --ok-label="Choose file" --cancel-label="Close" \
+                --text="Altium is not installed yet. Download the Altium Designer installer from altium.com with your own account, then choose it here." || exit 0
+            f="$(zenity --file-selection --title="Altium Designer installer" --file-filter="Installer | *.exe *.EXE")" || exit 0
+            installer=("$f")
+        fi
+        zenity --question --title="$T" --width=460 --ok-label="Start" --cancel-label="Cancel" \
+            --text="Wine will be prepared now, then the Altium installer opens. This takes about half an hour. Small windows open and close by themselves; leave them alone.
+
+In the Altium installer: sign in, keep the default folder, and untick \"Run Altium Designer\" on the last page." || exit 0
+        "$A/setup.sh" "${installer[@]}" 2>&1 9>&- | tee "$W/logs/first-start.log" | sed -u -n 's/\x1b\[[0-9;]*m//g; s/^==> /# /p' |
+            zenity --progress --pulsate --auto-close --no-cancel --width=460 --title="$T" --text="Starting" || true
+        [ -f "$X2" ] || { tell "The setup did not finish. Start the app again to continue. Details: $W/logs/first-start.log"; exit 1; }
+    fi
+    [ -f "$X2" ] || exit 0
+fi
+exec "$A/altium.sh" "$@"

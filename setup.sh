@@ -7,16 +7,21 @@
 #                                          (only when Altium is not installed yet)
 #   ./setup.sh --report                    print system details for a test report
 set -euo pipefail
-HERE="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+HERE="${ALTIUM_WINE_HOME:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")}"   # set by the Flatpak only
 export ALTIUM_WINE_HOME="$HERE"
 
-RUNTIME=altium-wine-runtime-11.23-1-x86_64.tar.zst
-RUNTIME_URL="https://github.com/MrCloudy2/altium-wine/releases/download/runtime-11.23-1/$RUNTIME"
-RUNTIME_SHA=59701136a4f8a37d1a208a844682951d8e356812f36c7cb5f49ec8c3c3ac249f
+RUNTIME=altium-wine-runtime-11.23-2-x86_64.tar.zst
+# Every version is fixed here, so that the setup keeps working without updates. This release also holds copies of
+# DXVK and winetricks, used when the original address is gone. Microsoft's files may not be copied there.
+RELEASE=https://github.com/MrCloudy2/altium-wine/releases/download/v1.0
+RUNTIME_SHA=bf295fed00f3a17a7340ebab3a5db4dd92ca8e0b5cd4f9a4978b4480a088517b
 DXVK_URL=https://github.com/doitsujin/dxvk/releases/download/v3.2/dxvk-3.2.tar.gz
 DXVK_SHA=17449ed21602377971289eb2984750699825ac1bac3bbfa2426b2bba0f355692
 WINETRICKS_URL=https://raw.githubusercontent.com/Winetricks/winetricks/20260125/src/winetricks
 WINETRICKS_SHA=431f82fc74000e6c864409f1d8fb495d696c03928808e3e8acffc45179312a7b
+VCREDIST_URL=https://download.visualstudio.microsoft.com/download/pr/ced55bd0-7b56-4221-832d-ba87f2f40e8c
+VCREDIST_X86=0c09f2611660441084ce0df425c51c11e147e6447963c3690f97e0b25c55ed64
+VCREDIST_X64=cc0ff0eb1dc3f5188ae6300faef32bf5beeba4bdd6e8e445a9184072096b713b
 
 PREFIX="$HERE/prefix"; DONE="$PREFIX/.altium-setup"; LOG="$HERE/logs/setup-$(date +%Y%m%d-%H%M%S).log"
 X2="$PREFIX/drive_c/Program Files/Altium/AD26/X2.EXE"
@@ -27,7 +32,8 @@ step_done() { [ -e "$DONE/$1" ]; }
 mark()      { : >"$DONE/$1"; }
 has_gpu()   { cat /sys/class/drm/card*/device/vendor 2>/dev/null | grep -qi "$1"; }
 downloads_dir() { # xdg-user-dir answers $HOME when nothing is configured
-    local d; d="$(xdg-user-dir DOWNLOAD 2>/dev/null || true)"
+    local d cfg="${XDG_CONFIG_HOME:-}"; [ -z "${FLATPAK_ID:-}" ] || cfg="$HOME/.config"
+    d="$(XDG_CONFIG_HOME="$cfg" xdg-user-dir DOWNLOAD 2>/dev/null || true)"
     if [ -n "$d" ] && [ "${d%/}" != "${HOME%/}" ]; then echo "$d"; else echo "$HOME/Downloads"; fi
 }
 
@@ -36,17 +42,23 @@ find_installer() { # newest Altium installer in Downloads, ./installers or this 
         -iname '*altium*setup*.exe' -printf '%T@ %p\n' 2>/dev/null | sort -rn | sed -n '1s/^[^ ]* //p' || true
 }
 
-fetch() { # url sha256 file
-    if ! echo "$2  $3" | sha256sum -c --status 2>/dev/null; then
-        curl -fL --retry 3 --progress-bar -o "$3.part" "$1" || die "download failed: $1"
-        echo "$2  $3.part" | sha256sum -c --status || { rm -f "$3.part"; die "checksum mismatch: $1"; }
-        mv "$3.part" "$3"
-    fi
+fetch() { # sha256 file url [second url]
+    local sum="$1" file="$2" url; shift 2
+    echo "$sum  $file" | sha256sum -c --status 2>/dev/null && return
+    for url in "$@"; do
+        if curl -fL --retry 3 --progress-bar -o "$file.part" "$url" && echo "$sum  $file.part" | sha256sum -c --status; then
+            mv "$file.part" "$file"; return
+        fi
+        warn "download failed or changed: $url"
+    done
+    return 1
 }
 
 report() {
-    echo "altium-wine: $(git -C "$HERE" rev-parse --short HEAD 2>/dev/null || echo unknown)"
-    echo "os: $(. /etc/os-release; echo "$PRETTY_NAME"), kernel $(uname -r)"
+    local osr=/etc/os-release; [ ! -e /run/host/os-release ] || osr=/run/host/os-release
+    echo "altium-wine: $(git -C "$HERE" rev-parse --short HEAD 2>/dev/null || echo unknown)${FLATPAK_ID:+, Flatpak}, $(cat "$HERE/wine-runtime/.runtime" 2>/dev/null || echo "own Wine build")"
+    # shellcheck disable=SC1090
+    echo "os: $(. "$osr"; echo "$PRETTY_NAME"), kernel $(uname -r)"
     echo "desktop: ${XDG_CURRENT_DESKTOP:-?} (${XDG_SESSION_TYPE:-?})"
     echo "cpu: $(sed -n 's/^model name[^:]*: //p' /proc/cpuinfo | head -1)"
     echo "ram: $(awk '/MemTotal/{printf "%.0f GB", $2/1048576}' /proc/meminfo)"
@@ -70,6 +82,7 @@ report() {
 INSTALLER=
 case "${1:-}" in
     --report) report; exit 0 ;;
+    --find-installer) INSTALLER="$(find_installer)"; echo "$INSTALLER"; [ -n "$INSTALLER" ]; exit ;;
     -h|--help) sed -n '3,9s/^# \{0,1\}//p' "$0"; exit 0 ;;
     -*) die "unknown option $1 (see --help)" ;;
     ?*) INSTALLER="$(realpath -- "$1")"; [ -f "$INSTALLER" ] || die "no such file: $1" ;;
@@ -97,21 +110,23 @@ if [ ! -f "$X2" ] || [ -n "$INSTALLER" ]; then
 fi
 [ "$(df --output=avail -k "$HERE" | tail -1)" -gt $((15 * 1024 * 1024)) ] || warn "less than 15 GB free; Altium needs about 10 GB"
 
-if command -v pacman >/dev/null; then
+PKG_FAILED=
+if [ -n "${FLATPAK_ID:-}" ]; then :   # everything is inside the Flatpak
+elif command -v pacman >/dev/null; then
     pkgs=(attr desktop-file-utils fontconfig freetype2 gettext libpcap libunwind libxcursor libxkbcommon libxi libxrandr
-          libxxf86vm libxinerama libxcomposite wayland gnutls alsa-lib libpulse mesa vulkan-icd-loader vulkan-driver
-          winetricks cabextract unzip curl zstd xdg-utils)
+          libxxf86vm libxinerama libxcomposite libxdamage wayland gnutls alsa-lib libpulse mesa vulkan-icd-loader vulkan-driver
+          cabextract unzip curl zstd xdg-utils)
     ! has_gpu 0x1002 || pkgs+=(vulkan-radeon)
     ! has_gpu 0x8086 || pkgs+=(vulkan-intel)
     missing=(); while read -r p; do [ -z "$p" ] || missing+=("$p"); done < <(pacman -T "${pkgs[@]}" || true)
     if [ ${#missing[@]} -gt 0 ]; then
         say "Missing packages: ${missing[*]}"
-        sudo pacman -S --needed "${missing[@]}" || die "install these packages, then run this script again"
+        sudo pacman -S --needed "${missing[@]}" || PKG_FAILED=1
     fi
 elif command -v dnf >/dev/null && command -v rpm >/dev/null; then
     # No winetricks here: Fedora's package pulls in a complete second Wine. It is downloaded below instead.
     # mesa-vulkan-drivers covers AMD, Intel and nouveau.
-    pkgs=(alsa-lib cabextract curl desktop-file-utils fontconfig freetype gnutls libX11 libXcomposite libXcursor libXext
+    pkgs=(alsa-lib cabextract curl desktop-file-utils fontconfig freetype gnutls libX11 libXcomposite libXcursor libXdamage libXext
           libXfixes libXi libXinerama libXrandr libXrender libXxf86vm libglvnd-egl libglvnd-glx libwayland-client
           libxkbcommon mesa-dri-drivers mesa-vulkan-drivers ntsync-autoload pulseaudio-libs tar unzip vulkan-loader xdg-utils zstd)
     missing=(); for p in "${pkgs[@]}"; do rpm -q --whatprovides "$p" >/dev/null 2>&1 || missing+=("$p"); done
@@ -120,30 +135,51 @@ elif command -v dnf >/dev/null && command -v rpm >/dev/null; then
         if [ -e /run/ostree-booted ]; then   # Silverblue, Kinoite, Bazzite: read-only system
             die "run: rpm-ostree install ${missing[*]}   then restart the computer and run this script again"
         fi
-        sudo dnf install "${missing[@]}" || die "install these packages, then run this script again"
+        sudo dnf install "${missing[@]}" || PKG_FAILED=1
     fi
     if has_gpu 0x10de && [ ! -e /proc/driver/nvidia/version ]; then
         warn "NVIDIA card without NVIDIA's driver; install akmod-nvidia from RPM Fusion for usable speed"
     fi
 else
-    warn "neither Arch nor Fedora: install the Wine dependencies and a Vulkan driver yourself"
+    warn "neither Arch nor Fedora: install the Wine dependencies and a Vulkan driver yourself (see README.md)"
 fi
+glibc="$(getconf GNU_LIBC_VERSION | cut -d' ' -f2)"
+if [ ! -x "$HERE/wine-runtime/bin/wine" ] && [ "$(printf '2.38\n%s\n' "$glibc" | sort -V | head -1)" != 2.38 ]; then
+    die "the ready-made Wine needs glibc 2.38 and this system has $glibc; build it here first: tools/build-wine.sh"
+fi
+missing=()
+# Package names change over the years. What counts is that these programs and libraries are really there.
 for c in cabextract unzip curl zstd xdg-open; do command -v "$c" >/dev/null || die "missing command: $c"; done
+if [ -z "${FLATPAK_ID:-}" ]; then
+libs="$(PATH="$PATH:/sbin:/usr/sbin" ldconfig -p | grep x86-64 || true)"
+for l in libX11.so.6 libXext.so.6 libXcursor.so.1 libXi.so.6 libXrandr.so.2 libXrender.so.1 libXfixes.so.3 libXinerama.so.1 \
+         libXcomposite.so.1 libXdamage.so.1 libfreetype.so.6 libfontconfig.so.1 libgnutls.so.30 libvulkan.so.1 libGL.so.1 libEGL.so.1; do
+    [[ "$libs" == *"$l "* ]] || missing+=("$l")
+done
+fi
+[ ${#missing[@]} = 0 ] || die "missing libraries: ${missing[*]}; install the packages that contain them, then run this script again"
+[ -z "$PKG_FAILED" ] || warn "not all packages could be installed, but everything important is there; continuing"
 
 mkdir -p "$HERE/logs" "$HERE/downloads"
 echo "Log: $LOG"
-if ! command -v winetricks >/dev/null; then
-    mkdir -p "$HERE/downloads/bin"
-    fetch "$WINETRICKS_URL" "$WINETRICKS_SHA" "$HERE/downloads/bin/winetricks"
-    chmod +x "$HERE/downloads/bin/winetricks"; PATH="$HERE/downloads/bin:$PATH"
+# Always this version, also when the system has another one.
+if [ -z "${FLATPAK_ID:-}" ]; then
+mkdir -p "$HERE/downloads/bin"
+fetch "$WINETRICKS_SHA" "$HERE/downloads/bin/winetricks" "$WINETRICKS_URL" "$RELEASE/winetricks" || die "could not get winetricks"
+chmod +x "$HERE/downloads/bin/winetricks"; PATH="$HERE/downloads/bin:$PATH"
 fi
 
 # ---- patched Wine -----------------------------------------------------------
-if [ ! -x "$HERE/wine-runtime/bin/wine" ]; then
+# Replaced when this script names a newer one. A self-built runtime has no SOURCE.txt and is left alone.
+if [ ! -x "$HERE/wine-runtime/bin/wine" ] ||
+   { [ -f "$HERE/wine-runtime/SOURCE.txt" ] && [ "$(cat "$HERE/wine-runtime/.runtime" 2>/dev/null)" != "$RUNTIME" ]; }; then
+    ! pgrep -x X2.EXE >/dev/null || die "close Altium first, then run this script again"
+    [ ! -x "$HERE/wine-runtime/bin/wineserver" ] || WINEPREFIX="$HERE/prefix" "$HERE/wine-runtime/bin/wineserver" -k || true
     say "Downloading the patched Wine (70 MB)"
-    fetch "$RUNTIME_URL" "$RUNTIME_SHA" "$HERE/downloads/$RUNTIME"
+    fetch "$RUNTIME_SHA" "$HERE/downloads/$RUNTIME" "$RELEASE/$RUNTIME" || die "could not get the patched Wine"
     rm -rf "$HERE/wine-runtime.new"; mkdir "$HERE/wine-runtime.new"
     tar --zstd -xf "$HERE/downloads/$RUNTIME" -C "$HERE/wine-runtime.new" --strip-components=1
+    echo "$RUNTIME" >"$HERE/wine-runtime.new/.runtime"
     rm -rf "$HERE/wine-runtime"; mv "$HERE/wine-runtime.new" "$HERE/wine-runtime"
 fi
 source "$HERE/env.sh" || exit 1
@@ -161,8 +197,19 @@ if ! step_done prefix; then
     quiet wineserver -w
     mark prefix
 fi
+# Wine updates an existing prefix when its own files have another date. Do that here: on its own, .NET would stop it with
+# the window "This application could not be started".
+if [ "$(cat "$PREFIX/.update-timestamp" 2>/dev/null)" != "$(stat -Lc %Y "$HERE/wine-runtime/share/wine/wine.inf")" ]; then
+    say "Updating the Wine prefix"
+    WINEDLLOVERRIDES="mscoree,mshtml,winemenubuilder.exe=" quiet wineboot -u
+    quiet wineserver -w
+fi
 if ! step_done winetricks; then
     say "Installing .NET 4.8, fonts and Visual C++ libraries (10-20 minutes, windows may flash by)"
+    # winetricks gets these from an address that always has the newest version; put the known one into its cache first.
+    vc="${XDG_CACHE_HOME:-$HOME/.cache}/winetricks/vcrun2022"; mkdir -p "$vc"
+    fetch "$VCREDIST_X86" "$vc/vc_redist.x86.exe" "$VCREDIST_URL/${VCREDIST_X86^^}/VC_redist.x86.exe" || true
+    fetch "$VCREDIST_X64" "$vc/vc_redist.x64.exe" "$VCREDIST_URL/${VCREDIST_X64^^}/VC_redist.x64.exe" || true
     quiet winetricks -q --force win10 corefonts vcrun2022 d3dcompiler_47 msxml6 dotnet48
     quiet winetricks -q win10          # dotnet48 leaves the prefix on an older Windows version
     quiet wineserver -w
@@ -170,7 +217,7 @@ if ! step_done winetricks; then
 fi
 if ! step_done dxvk; then
     say "Installing DXVK 3.2"
-    fetch "$DXVK_URL" "$DXVK_SHA" "$HERE/downloads/dxvk-3.2.tar.gz"
+    fetch "$DXVK_SHA" "$HERE/downloads/dxvk-3.2.tar.gz" "$DXVK_URL" "$RELEASE/dxvk-3.2.tar.gz" || die "could not get DXVK"
     tar -xzf "$HERE/downloads/dxvk-3.2.tar.gz" -C "$HERE/downloads"
     for d in dxgi d3d8 d3d9 d3d10core d3d11; do
         install -m644 "$HERE/downloads/dxvk-3.2/x64/$d.dll" "$PREFIX/drive_c/windows/system32/$d.dll"
@@ -224,13 +271,16 @@ if [ -n "$RUN_INSTALLER" ]; then
     reg_add 'HKCU\Software\Wine\Explorer\Desktops' /v Default /d 1600x1000
     wineserver -k || true; wineserver -w || true
     wine "Z:${INSTALLER//\//\\}" >>"$LOG" 2>&1 || true
-    if [ -t 0 ]; then read -rp "    Press Enter when the installer has finished and is closed. " _; fi
+    if [ -n "${FLATPAK_ID:-}" ] && [ ! -t 0 ]; then
+        zenity --info --title="Altium installer" --text="Click OK when the Altium installer has finished and is closed." || true
+    elif [ -t 0 ]; then read -rp "    Press Enter when the installer has finished and is closed. " _; fi
     vdesk_off; trap - EXIT   # also done below, in case an earlier run was interrupted
     wineserver -k || true; wineserver -w || true
     [ -f "$X2" ] || die "Altium is not installed in the default folder yet; run ./setup.sh again (log: $LOG)"
 fi
 
 vdesk_off
+[ -z "${FLATPAK_ID:-}" ] || { say "Done."; exit 0; }
 apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"; mkdir -p "$apps"
 exec_path="$HERE/altium.sh"; exec_path="${exec_path//\\/\\\\\\\\}"; exec_path="${exec_path//%/%%}"
 cat >"$apps/altium-wine.desktop" <<DESKTOP

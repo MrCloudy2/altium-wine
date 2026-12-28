@@ -1,0 +1,104 @@
+# COMMAND [NAME [VALUE]] [| ACTION]       see README.md
+# time  = first visible reaction, and when the picture is finished
+# draw  = the same, but the middle of the window must have changed (document really loaded)
+# popup = time until a menu or dialog is there and drawn
+# fps   = pictures per second on the screen during steady input (value: seconds, then mouse moves per second)
+# lag   = time from one input to the first change on the screen
+
+base
+start
+memory mem.start
+
+# --- menus and dialogs without a document
+popup menu.file            | click TL 18 39
+popup menu.view            | click TL 56 39
+popup menu.panels_button   | click BR -22 -9
+popup dialog.preferences 60 | click TR -146 39
+
+# --- window
+time window.restore        | restore
+time window.resize_small   | resize 1400 900
+time window.resize_big     | resize 1800 1000
+time window.maximize       | maximize
+
+# --- small project (ODrive)
+time project.open_small 120 | open odrive\two_ax_PCB.PrjPcb
+script Compile
+do                         | closepanels
+draw sch.open_small        | open odrive\Top.SchDoc
+draw sch.open_second       | open odrive\MotorCell.SchDoc
+do                         | key CTRL+PGDN
+fps  sch.small.pan pan
+fps  sch.small.zoom zoom
+fps  sch.small.scroll scroll
+fps  sch.small.hover hover
+lag  sch.small.zoom_lag zoom
+popup sch.menu_context     | click C 0 0 right
+popup sch.menu_place       | key P
+time sch.panel_properties_toggle1 | key F11
+time sch.panel_properties_toggle2 | key F11
+time sch.panel_filter_toggle1     | key F12
+time sch.panel_filter_toggle2     | key F12
+script Sheet               | odrive\Top.SchDoc
+
+draw pcb.open_small 120    | open odrive\PCB.PcbDoc
+do                         | key 2
+do                         | key CTRL+PGDN
+fps  pcb.small.2d_pan pan
+fps  pcb.small.2d_zoom zoom
+fps  pcb.small.2d_hover hover
+lag  pcb.small.2d_zoom_lag zoom
+popup pcb.menu_context     | click C 0 0 right
+popup pcb.menu_design      | key D
+popup pcb.panel_viewconfig   | key L
+time pcb.panel_properties_toggle1 | key F11
+time pcb.panel_properties_toggle2 | key F11
+draw pcb.small.to_3d_first | key 3
+do                         | key CTRL+PGDN
+fps  pcb.small.3d_orbit orbit
+fps  pcb.small.3d_pan pan
+fps  pcb.small.3d_zoom zoom
+fps  pcb.small.3d_cursor hover
+fps  pcb.small.3d_cursor_fast_mouse hover 3 1000
+lag  pcb.small.3d_cursor_lag move
+draw pcb.small.flip        | key CTRL+F
+draw pcb.small.flip_back   | key CTRL+F
+draw pcb.small.to_2d       | key 2
+draw pcb.small.to_3d_again | key 3
+do                         | key 2
+memory mem.small
+
+draw tab.pcb_to_sch        | open odrive\Top.SchDoc
+draw tab.sch_to_pcb        | open odrive\PCB.PcbDoc
+script Board               | odrive\PCB.PcbDoc
+script Work                | odrive\PCB.PcbDoc
+
+# --- large project (AFCKU, 70 MB board)
+time project.open_large 180 | open afcku\AFCKU.PrjPcb
+do                         | closepanels
+draw sch.open_large 120    | open afcku\FPGA_MGT.SchDoc
+do                         | key CTRL+PGDN
+fps  sch.large.pan pan
+fps  sch.large.zoom zoom
+lag  sch.large.zoom_lag zoom
+draw pcb.open_large 300    | open afcku\AFCKU.PcbDoc
+do                         | key 2
+do                         | key CTRL+PGDN
+fps  pcb.large.2d_pan pan
+fps  pcb.large.2d_zoom zoom
+fps  pcb.large.2d_hover hover
+lag  pcb.large.2d_zoom_lag zoom
+draw pcb.large.to_3d_first 180 | key 3
+do                         | key CTRL+PGDN
+shot pcb-large-3d
+fps  pcb.large.3d_orbit orbit
+fps  pcb.large.3d_zoom zoom
+fps  pcb.large.3d_cursor hover
+fps  pcb.large.3d_cursor_fast_mouse hover 3 1000
+do                         | key 2
+script Board 1200          | afcku\AFCKU.PcbDoc
+memory mem.large
+
+# the next run must not start with these documents
+script CloseAll 60
+quit

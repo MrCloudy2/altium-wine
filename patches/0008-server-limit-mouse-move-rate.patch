@@ -1,0 +1,120 @@
+--- a/server/queue.c
++++ b/server/queue.c
+@@ -123,8 +123,16 @@
+     timeout_t              user_time;     /* time of last user input */
+     unsigned char          desktop_keystate[256]; /* desktop keystate when keystate was synced */
+     input_shm_t           *shared;        /* thread input in session shared memory */
++    timeout_t              mouse_time;    /* time when the last mouse move was queued */
++    struct message        *held_move;     /* mouse move that waits for the minimum interval */
++    struct thread         *held_thread;   /* thread that receives the held mouse move */
++    struct timeout_user   *held_timeout;  /* timeout that queues the held mouse move */
+ };
+ 
++/* Mice report up to 1000 moves per second. An application that needs longer to handle each move never empties its
++ * queue, and so never gets to repaint. Queue moves at most at this interval, the last position is always queued. */
++#define MOUSE_MOVE_INTERVAL (6 * 10000)
++
+ struct msg_queue
+ {
+     struct object          obj;             /* object header */
+@@ -227,6 +235,10 @@
+         list_init( &input->msg_list );
+         list_init( &input->attachments );
+         input->user_time = 0;
++        input->mouse_time = 0;
++        input->held_move = NULL;
++        input->held_thread = NULL;
++        input->held_timeout = NULL;
+         input->shared = NULL;
+ 
+         memcpy( input->desktop_keystate, (const void *)input->desktop->shared->keystate,
+@@ -1384,6 +1396,9 @@
+         free( attach );
+     }
+ 
++    if (input->held_timeout) remove_timeout_user( input->held_timeout );
++    if (input->held_move) free_message( input->held_move );
++    if (input->held_thread) release_object( input->held_thread );
+     empty_msg_list( &input->msg_list );
+     if ((desktop = input->desktop))
+     {
+@@ -1848,6 +1863,68 @@
+ }
+ 
+ /* queue a hardware message into a given thread input */
++/* queue the mouse move that has been held back, if any */
++static void flush_held_mouse_move( struct thread_input *input )
++{
++    struct message *msg = input->held_move;
++    struct thread *thread = input->held_thread;
++
++    if (input->held_timeout) remove_timeout_user( input->held_timeout );
++    input->held_timeout = NULL;
++    input->held_move = NULL;
++    input->held_thread = NULL;
++    if (!msg) return;
++
++    input->mouse_time = monotonic_time;
++    if (!thread->queue || thread->queue->input != input || merge_message( input, msg )) free_message( msg );
++    else
++    {
++        msg->unique_id = 0;
++        list_add_tail( &input->msg_list, &msg->entry );
++        set_queue_bits( thread->queue, QS_MOUSEMOVE );
++    }
++    release_object( thread );
++}
++
++static void held_mouse_move_timeout( void *private )
++{
++    struct thread_input *input = private;
++
++    input->held_timeout = NULL;
++    flush_held_mouse_move( input );
++}
++
++/* hold back a mouse move that comes too soon after the last one; return 1 if the message was taken */
++static int hold_mouse_move( struct thread_input *input, struct thread *thread, struct message *msg )
++{
++    timeout_t elapsed = monotonic_time - input->mouse_time;
++
++    if (msg->msg != WM_MOUSEMOVE)
++    {
++        flush_held_mouse_move( input );  /* keep the order of moves, clicks and keys */
++        return 0;
++    }
++    if (input->held_move)
++    {
++        free_message( input->held_move );
++        input->held_move = NULL;
++        release_object( input->held_thread );
++        input->held_thread = NULL;
++    }
++    if (elapsed >= MOUSE_MOVE_INTERVAL)
++    {
++        flush_held_mouse_move( input );
++        input->mouse_time = monotonic_time;
++        return 0;
++    }
++    if (!input->held_timeout &&
++        !(input->held_timeout = add_timeout_user( elapsed - MOUSE_MOVE_INTERVAL, held_mouse_move_timeout, input )))
++        return 0;
++    input->held_move = msg;
++    input->held_thread = (struct thread *)grab_object( thread );
++    return 1;
++}
++
+ static void queue_hardware_message( struct desktop *desktop, struct message *msg, int always_queue )
+ {
+     desktop_shm_t *desktop_shm = desktop->shared;
+@@ -1909,7 +1986,9 @@
+     }
+ 
+     if (win != msg->win) always_queue = 1;
+-    if (!always_queue || merge_message( input, msg )) free_message( msg );
++    if (!always_queue) free_message( msg );
++    else if (hold_mouse_move( input, thread, msg )) /* nothing */;
++    else if (merge_message( input, msg )) free_message( msg );
+     else
+     {
+         msg->unique_id = 0;  /* will be set once we return it to the app */

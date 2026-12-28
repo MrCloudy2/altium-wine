@@ -1,167 +1,172 @@
-# Altium Designer on Linux through Wine
+# Altium Designer on Linux
 
-A setup script and Wine patches that make **Altium Designer 26.12** usable on Linux: menus, dialogs, the Home page,
-schematic, PCB in 2D and 3D, xSignals, rules, DRC, layer stack and ActiveBOM.
+Runs **Altium Designer 26.12** on Linux through a patched Wine, set up with one command. Schematic, PCB in 2D and 3D,
+menus, panels, rules, DRC, layer stack, ActiveBOM and the Home page work, with a small board in 3D at 130-160 fps on the test PC (RTX 3060).
 
-> **Experimental.** Developed on one machine (CachyOS, KDE Wayland, RTX 3060) and tested on a virtual display.
-> First AMD test (Arch Linux, RX 9070, Mesa 26.3): installs and runs, PCB editing in 2D and 3D works.
-> Work on copies of your projects.
+This repository contains **no Altium or Microsoft software**. You need your own Altium installer, account and licence.
+Not affiliated with or endorsed by Altium. Altium is a trademark of its owner.
 
-This repository contains **no Altium or Microsoft software**. You need your own Altium installer, account and
-licence. Not affiliated with or endorsed by Altium. Altium is a trademark of its owner.
+> Used so far on two PCs: NVIDIA on CachyOS and AMD on Arch. Keep a backup of your projects, and read the
+> [known limits](#known-limits).
 
-## Quick start (Arch-based systems and Fedora)
+## Install
+You need a 64-bit PC with a Vulkan graphics driver, 15 GB of free space and about half an hour, mostly waiting.
+
+| Way | For | State |
+|---|---|---|
+| **[Flatpak](#flatpak-recommended)**, the easiest | any distribution | setup and Altium tested on CachyOS; the sign-in inside the Altium installer not yet |
+| [Setup script](#setup-script-for-arch-and-fedora) | Arch, CachyOS, EndeavourOS, Manjaro, Fedora | works on Arch and CachyOS; on Fedora the setup is tested, Altium itself not yet |
+| [Build Wine yourself](#other-distributions-build-wine-yourself) | Debian, Ubuntu, openSUSE and others | build tested; Altium runs on that build (tested on CachyOS) |
+
+All three use the same patched Wine and are equally fast. With the first two it is ready-made.
+
+### Flatpak (recommended)
+The same patched Wine in one file, for every distribution with Flatpak. Altium is not inside: the first start asks for
+your own installer.
 1. Download the Altium Designer installer from altium.com and leave it in your `Downloads` folder.
-2. Run:
+2. Download [`altium-wine-x86_64.flatpak`](https://github.com/MrCloudy2/altium-wine/releases/latest/download/altium-wine-x86_64.flatpak) and install it:
+   ```sh
+   flatpak install --user ~/Downloads/altium-wine-x86_64.flatpak
+   ```
+   No Flatpak on your system yet? See [flatpak.org/setup](https://flatpak.org/setup/).
+3. Start **Altium Designer (Wine)** from the app menu and click Start. It prepares Wine first. Small windows appear and
+   close by themselves; leave them alone.
+4. When the Altium installer opens, sign in (this opens your browser) and keep the default folder. On the last page
+   untick **Run Altium Designer**, close the installer and click OK. Altium starts, from now on directly.
+
+If something stops halfway, start it again: it continues where it left off.
+
+Drawbacks compared to the setup script:
+- It does not update by itself. Download the new file and install it the same way; Altium and your settings stay.
+- It is a separate installation. Altium installed with `setup.sh` is not used, and both together need twice the space.
+- While Altium is running, a double-click on a file does not open it there. Use File > Open.
+- It can read your home folder and drives under `/mnt`, `/media` and `/run/media`. For other places:
+  `flatpak override --user --filesystem=/your/folder io.github.MrCloudy2.AltiumWine`
+
+Speed is no drawback: in our test it is the same as with the setup script ([numbers](#speed-compared-with-windows)).
+
+### Setup script for Arch and Fedora
+1. Download the Altium Designer installer from altium.com and leave it in your `Downloads` folder.
+2. NVIDIA only: install NVIDIA's own driver (on Fedora from [RPM Fusion](https://rpmfusion.org/Howto/NVIDIA)).
+3. Update your system, restart if it asks for it, and make sure `git` is installed. Then:
    ```sh
    git clone https://github.com/MrCloudy2/altium-wine ~/altium-wine
    cd ~/altium-wine
    ./setup.sh
    ```
-3. Start it with `./altium.sh`, or **Altium Designer (Wine)** in the app menu.
+4. The script asks for your password to install missing packages, then prepares Wine. Small windows appear and close by
+   themselves; leave them alone.
+5. When the Altium installer opens, sign in (this opens your browser) and keep the default folder. On the last page
+   untick **Run Altium Designer**, close the installer and press Enter in the terminal.
+6. Start **Altium Designer (Wine)** from the app menu, or `./altium.sh`.
 
-The script finds the installer by itself. To use another file: `./setup.sh path/to/AltiumDesignerSetup.exe`.
+If something stops halfway, run `./setup.sh` again: it continues where it left off. An installer in another place:
+`./setup.sh path/to/AltiumDesignerSetup.exe`. On Silverblue, Kinoite and Bazzite the script first prints an `rpm-ostree` command.
 
-## Testing on Arch Linux with an AMD graphics card
-You need about 15 GB of free space and an Altium account with a licence. Allow about half an hour, mostly waiting.
-
-**1. Update the system and install git**
-```sh
-sudo pacman -Syu git vulkan-tools
-```
-Restart if the kernel or Mesa was updated.
-
-**2. Check the graphics driver**
-```sh
-vulkaninfo --summary | grep -E 'deviceName|driverName'
-```
-Your AMD card should be listed with `radv`. If it is not, run `sudo pacman -S vulkan-radeon` and check again.
-
-**3. Install.** Put the Altium installer in `Downloads`, then:
+### Other distributions: build Wine yourself
+Also for anyone who prefers their own build. You need 8 GB of memory and 6 GB more free space. The first command prints
+the exact line that installs what your distribution needs.
 ```sh
 git clone https://github.com/MrCloudy2/altium-wine ~/altium-wine
 cd ~/altium-wine
-./setup.sh
+tools/build-wine.sh --deps      # prints the install command; run what it prints
+tools/build-wine.sh             # downloads Wine, applies the patches, builds: 10 to 40 minutes
+./setup.sh                      # continue with step 4 above
 ```
-- It may ask for your password to install missing Arch packages.
-- Small windows appear and close by themselves while .NET is installed. Leave them alone.
-- When the Altium installer opens, sign in (this opens your browser) and keep the default folder.
-- On the last page untick **Run Altium Designer**, close the installer, then press Enter in the terminal.
+Nothing is installed into the system. Tested on clean Ubuntu 26.04 and openSUSE Tumbleweed.
 
-If something stops halfway, run `./setup.sh` again. It continues where it left off.
+## Update
+**Flatpak:** close Altium, download the new file from the [releases](https://github.com/MrCloudy2/altium-wine/releases) and
+install it with the same command as the first time.
 
-**4. Start Altium**
-```sh
-./altium.sh
-```
-
-**5. Try these** on a copy of a project:
-- [ ] The Home page shows text and pictures
-- [ ] Menus open, stay readable and close without flicker
-- [ ] Schematic: scroll and zoom; is it smooth, is the text sharp?
-- [ ] PCB in 2D (key `2`): scroll and zoom
-- [ ] PCB in 3D (key `3`): rotate with Shift + right mouse button
-- [ ] Move a panel, open Preferences, close and reopen Altium
-- [ ] If you have two monitors: drag the window to the other one
-
-**6. Report back.** Open an [issue](https://github.com/MrCloudy2/altium-wine/issues) with what worked, what did not,
-and the output of:
-```sh
-./setup.sh --report
-```
-For a crash or a graphics fault, add a screenshot and the newest file in `logs/`. Issues are public, so remove
-personal paths and names from the log, and do not attach Altium files, licence files or your projects.
-
-**Update to the newest fixes.** Close Altium, then:
+**Setup script:** close Altium, then:
 ```sh
 cd ~/altium-wine
 git pull
 ./setup.sh
 ```
-This only applies what is new. Altium, your licence and your projects stay as they are.
+Altium, your licence and your projects stay as they are. If you built Wine yourself, run `tools/build-wine.sh` before
+`./setup.sh`. What is new: see the [releases](https://github.com/MrCloudy2/altium-wine/releases).
 
-**Remove everything**
+## Remove
+**Flatpak:** `flatpak uninstall --user --delete-data io.github.MrCloudy2.AltiumWine`
+
+**Setup script:**
 ```sh
 cd ~/altium-wine && ./wine-runtime/bin/wineserver -k; cd ~
 rm -rf ~/altium-wine ~/.local/share/applications/altium-wine.desktop
 ```
-This also deletes the Altium installation inside it. Move any projects you saved in that folder first.
+Both also delete the Altium installation inside. Move any projects you saved there first.
 
-## Testing on Fedora
-Tested so far: Fedora 45 in a container, up to the Altium installer. Altium itself has not been run on a real Fedora
-desktop yet, so your report helps. You need about 15 GB of free space and an Altium account with a licence.
+## Will it keep working without updates?
+That is the plan. Your system's Wine is never used, so a new Wine version cannot break anything here. Wine, DXVK,
+winetricks and the Visual C++ files are fixed versions with a checksum, and this repository's release keeps copies of
+everything that may be copied. An installation that works needs no downloads any more.
 
-**1. Update, then restart if the kernel or Mesa was updated**
-```sh
-sudo dnf upgrade --refresh
-sudo dnf install git vulkan-tools
-```
-AMD and Intel cards need nothing else. For NVIDIA, install the driver from
-[RPM Fusion](https://rpmfusion.org/Howto/NVIDIA) first.
-
-**2. Install.** Put the Altium installer in `Downloads`, then:
-```sh
-git clone https://github.com/MrCloudy2/altium-wine ~/altium-wine
-cd ~/altium-wine
-./setup.sh
-```
-Answer `y` when `dnf` asks to install the missing packages. Fedora's own Wine is not needed and not installed.
-On Silverblue, Kinoite or Bazzite the script prints an `rpm-ostree` command to run first.
-
-**3.** Continue with steps 3 (the notes) to 6 of the Arch section above: they are the same on Fedora, also updating
-and removing. If something is blocked by SELinux, add the output of `sudo ausearch -m avc -ts recent` to your report.
-
-## What the setup does
-- Downloads the patched Wine from this repository's [releases](https://github.com/MrCloudy2/altium-wine/releases)
-  and checks its SHA-256. It is separate from any Wine you have installed; do not mix the two.
-- Creates a Wine prefix in `prefix/` with .NET 4.8, fonts, the Visual C++ runtime and DXVK 3.2.
-- Replaces Wine's `start.exe`, which crashes on the long sign-in URL ([start.cs](tools/startfix/start.cs)).
-- Gives the Home page (WebView2) Wine's own Direct3D, while Altium itself uses DXVK.
-- Runs the Altium installer in a virtual desktop, because its sign-in window does not draw without one.
-
-Other distributions: install the dependencies of Wine, `cabextract`, `unzip`, `zstd` and a Vulkan
-driver yourself, then run the same script. This is untested.
-
-## What the patches fix
-| Patch | Fixes |
-|---|---|
-| `0001` user32 | Crash when opening menus (missing `InheritWindowMonitor`) |
-| `0002` win32u, winex11 | Crash when closing Messages, heads-up display, tooltip shadows, maximised offset, slow GDI+ text |
-| `0003` dcomp, dxgi | Garbled Home page, WebView2 using ~90% CPU |
-| `0004` d2d1 | Schematic at 1-2 fps with unreadable text; panning now runs at about 80-90 fps |
-
-Causes and measurements: [notes/2026-12-21-rendering-and-fps.md](notes/2026-12-21-rendering-and-fps.md).
+What nobody here can fix in advance: Microsoft removing its old downloads (.NET 4.8, Visual C++, fonts; only a new
+installation needs them), Altium's online services changing, the Home page's browser engine updating itself, and
+Altium versions newer than 26.12. Keep your Altium installer. If the ready-made Wine ever stops starting on a new
+distribution, build it yourself.
 
 ## Known limits
-- Fedora: tested in a container only, not on a desktop.
-- Not tested: Intel GPUs, several monitors, output jobs.
+- Not tested: Intel graphics, several monitors, output jobs (compare Gerber files before you order boards).
 - Routing in 2D can lag on boards with large polygons. Hiding the polygons helps.
+- Very large boards (70 MB) take about half a minute to open.
 - The heads-up display has an opaque background.
 - After clicking inside the Home page, Escape does not close an open menu. A click elsewhere in Altium does.
 
-## Building Wine yourself
-You need clang, lld, the usual Wine build dependencies, and the two source archives attached to the release.
-Unpack Wine to `build/wine-11.23` and apply all wine-staging patches to it with staging's `patchinstall.py`. Then:
-```sh
-cd build/wine-11.23
-for p in ../../patches/000*.patch; do patch -p1 < "$p"; done
-mkdir -p ../obj && cd ../obj
-../wine-11.23/configure --enable-archs=x86_64 --disable-tests
-make -j"$(nproc)" dlls/{user32,win32u,winex11.drv,dcomp,dxgi,d2d1}/all
-```
-`tools/deploy.sh` installs the result into `wine-runtime/`. `tools/make-runtime.sh` makes the release archive from
-Arch's generic `wine-staging` package and these modules.
+## Speed compared with Windows
+Measured on the same PC (i9-11900, RTX 3060, 2560x1440 at 180 Hz) with the same [test program](benchmark/README.md).
+**The Windows numbers are not measured yet** and will be added here.
 
-## Ground rules
-- Fixes go into Wine or the prefix configuration, never into Altium's files.
-- Nothing here patches, skips or fakes sign-in or licensing, and such contributions are not accepted.
+| Test | Linux, `setup.sh` | Linux, Flatpak | Windows |
+|---|---|---|---|
+| Start Altium until ready | 12.7 s | 13.6 s | not measured yet |
+| Close Altium with X | 2.7 s | 2.7 s | not measured yet |
+| Open the Preferences | 0.2 s | 0.2 s | not measured yet |
+| Schematic, pan | 161 fps | 157 fps | not measured yet |
+| Large schematic, pan | 42 fps | 42 fps | not measured yet |
+| Open a small board (ODrive) | 8.2 s | 7.9 s | not measured yet |
+| Small board 2D, pan | 154 fps | 158 fps | not measured yet |
+| Small board 3D, rotate | 157 fps | 177 fps | not measured yet |
+| 3D cursor, delay | 19 ms | 16 ms | not measured yet |
+| Open a large board (AFCKU, 70 MB) | 36.4 s | 37.0 s | not measured yet |
+| Large board 2D, pan | 74 fps | 77 fps | not measured yet |
+| Large board 3D, rotate | 68 fps | 67 fps | not measured yet |
+| Memory with the large board | 5.2 GB | 5.2 GB | not measured yet |
 
-## Layout
-- `setup.sh`: setup; `altium.sh`, `env.sh`: launcher and environment
-- `patches/`: Wine patches
-- `tools/`: runtime build, the `start.exe` stub, an isolated test display, UI automation
-- `tests/test-launchers.sh`: launcher tests, no Wine needed
-- `notes/`: findings by date
+Middle value of 3 runs (`setup.sh`) and 2 runs (Flatpak), 28 December 2026.
+
+## Something does not work?
+[TESTING.md](TESTING.md) says where the logs are, what to try and how to report it. Reports from other graphics
+cards and distributions help most, also when everything works.
+
+## How it works
+`setup.sh` downloads the patched Wine from the [releases](https://github.com/MrCloudy2/altium-wine/releases), checks it
+and creates a separate Windows environment in `prefix/` with .NET 4.8, fonts, the Visual C++ runtime and DXVK 3.2. It
+replaces Wine's `start.exe`, which crashes on the long sign-in address ([start.cs](tools/startfix/start.cs)), and gives the
+Home page (WebView2) Wine's own Direct3D, while Altium itself uses DXVK.
+
+| Patch | Fixes |
+|---|---|
+| `0001` user32 | Crash when opening menus (missing `InheritWindowMonitor`) |
+| `0002` win32u, winex11 | Crash when closing Messages, heads-up display, tooltip shadows, maximized offset, slow GDI+ text |
+| `0003` dcomp, dxgi | Garbled Home page, WebView2 using ~90% CPU |
+| `0004` d2d1 | Schematic at 1-2 fps with unreadable text |
+| `0005` winex11 | 3D cursor shown half a second late |
+| `0006` winex11 | A maximized window could not be dragged out of full size |
+| `0007` win32u | Hang in NVIDIA's driver when a second large board is closed |
+| `0008` wineserver | 3D view stopped redrawing while the mouse moved fast |
+
+Causes and measurements are in [notes/](notes/). The patches apply to Wine 11.23 with all of wine-staging 11.23, in order,
+with `patch -p1`; both source archives are attached to the release. `tools/make-runtime.sh` makes the release archive.
+
+- `setup.sh`, `altium.sh`, `env.sh`: setup, launcher, environment
+- `patches/`: Wine patches; `flatpak/`: launcher of the Flatpak; `tools/`: builds, the `start.exe` stub, an isolated test display, UI automation
+- `benchmark/`: the same speed test for Windows and Linux; `tests/`: launcher tests, no Wine needed
+
+**Ground rules.** Fixes go into Wine or its configuration, never into Altium's files. Nothing here patches, skips or
+fakes sign-in or licensing, and such contributions are not accepted.
 
 ## Licence
 Everything in this repository is under the GNU LGPL, version 2.1 or later, like Wine itself. See [LICENSE](LICENSE).

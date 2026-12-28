@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Altium Designer (Wine)
+Comment=PCB design, with your own Altium installer and licence
+Exec=altium-wine %f
+Icon=io.github.MrCloudy2.AltiumWine
+Categories=Development;Electronics;
+StartupWMClass=x2.exe

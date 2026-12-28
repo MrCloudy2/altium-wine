@@ -1,0 +1,263 @@
+--- a/dlls/winex11.drv/init.c
++++ b/dlls/winex11.drv/init.c
+@@ -27,12 +27,17 @@
+ #include <stdarg.h>
+ #include <string.h>
+ #include <assert.h>
++#include <dlfcn.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <signal.h>
+ 
+ #include "windef.h"
+ #include "winbase.h"
+ #include "winreg.h"
+ #include "x11drv.h"
+ #include "xcomposite.h"
++#include <X11/extensions/Xdamage.h>
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(x11drv);
+@@ -258,6 +263,170 @@
+     return 0;
+ }
+ 
++/* Frames presented by Vulkan or OpenGL reach the offscreen window some time after the present call has returned.
++ * Copying the window at that point misses the new frame, which then only becomes visible with the next present.
++ * Watch the offscreen windows with the Damage extension, and copy them again when their contents change.
++ *
++ * This uses a separate display connection and a thread which isn't a Wine thread, it must only use Xlib. */
++
++struct offscreen_copy
++{
++    struct list entry;
++    Damage      damage;
++    Window      src;
++    Window      dst;
++    GC          gc;
++    RECT        rect;    /* destination rectangle in dst */
++    BOOL        valid;   /* the destination is up to date */
++};
++
++Display *offscreen_copy_display;
++static struct list offscreen_copies = LIST_INIT( offscreen_copies );
++static pthread_mutex_t offscreen_copy_lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_once_t offscreen_copy_once = PTHREAD_ONCE_INIT;
++static int damage_event_base;
++
++#define MAKE_FUNCPTR(f) static typeof(f) * p##f;
++MAKE_FUNCPTR(XDamageCreate)
++MAKE_FUNCPTR(XDamageDestroy)
++MAKE_FUNCPTR(XDamageQueryExtension)
++MAKE_FUNCPTR(XDamageSubtract)
++#undef MAKE_FUNCPTR
++
++static void *offscreen_copy_thread( void *arg )
++{
++    Display *display = arg;
++    struct offscreen_copy *copy;
++    XEvent event;
++
++    for (;;)
++    {
++        XNextEvent( display, &event );
++        if (event.type != damage_event_base + XDamageNotify) continue;
++
++        pthread_mutex_lock( &offscreen_copy_lock );
++        LIST_FOR_EACH_ENTRY( copy, &offscreen_copies, struct offscreen_copy, entry )
++        {
++            if (copy->damage != ((XDamageNotifyEvent *)&event)->damage) continue;
++            /* reset the damage first, to be notified about anything that is drawn after the copy */
++            pXDamageSubtract( display, copy->damage, None, None );
++            if (copy->valid) XCopyArea( display, copy->src, copy->dst, copy->gc, 0, 0, copy->rect.right - copy->rect.left,
++                                        copy->rect.bottom - copy->rect.top, copy->rect.left, copy->rect.top );
++            XFlush( display );
++            break;
++        }
++        pthread_mutex_unlock( &offscreen_copy_lock );
++    }
++    return NULL;
++}
++
++static void init_offscreen_copy(void)
++{
++    pthread_attr_t attr;
++    pthread_t thread;
++    sigset_t set, old;
++    Display *display;
++    void *handle;
++    int error_base;
++
++    if (!(handle = dlopen( "libXdamage.so.1", RTLD_NOW )))
++    {
++        WARN( "libXdamage not found, frames of clipped windows may be shown late\n" );
++        return;
++    }
++#define LOAD_FUNCPTR(f) if (!(p##f = dlsym( handle, #f ))) return
++    LOAD_FUNCPTR(XDamageCreate);
++    LOAD_FUNCPTR(XDamageDestroy);
++    LOAD_FUNCPTR(XDamageQueryExtension);
++    LOAD_FUNCPTR(XDamageSubtract);
++#undef LOAD_FUNCPTR
++
++    if (!(display = XOpenDisplay( NULL ))) return;
++    fcntl( ConnectionNumber( display ), F_SETFD, FD_CLOEXEC );
++    if (!pXDamageQueryExtension( display, &damage_event_base, &error_base ))
++    {
++        WARN( "Damage extension not supported\n" );
++        XCloseDisplay( display );
++        return;
++    }
++    offscreen_copy_display = display;
++
++    /* Wine's signal handlers need a TEB */
++    sigfillset( &set );
++    pthread_sigmask( SIG_BLOCK, &set, &old );
++    pthread_attr_init( &attr );
++    pthread_attr_setdetachstate( &attr, PTHREAD_CREATE_DETACHED );
++    if (pthread_create( &thread, &attr, offscreen_copy_thread, display )) offscreen_copy_display = NULL;
++    pthread_attr_destroy( &attr );
++    pthread_sigmask( SIG_SETMASK, &old, NULL );
++}
++
++static struct offscreen_copy *create_offscreen_copy( Window window )
++{
++    struct offscreen_copy *copy;
++
++    pthread_once( &offscreen_copy_once, init_offscreen_copy );
++    if (!offscreen_copy_display || !(copy = calloc( 1, sizeof(*copy) ))) return NULL;
++
++    XSync( gdi_display, False ); /* make sure that the window exists for the other connection */
++    copy->src = window;
++
++    pthread_mutex_lock( &offscreen_copy_lock );
++    copy->damage = pXDamageCreate( offscreen_copy_display, window, XDamageReportNonEmpty );
++    XSync( offscreen_copy_display, False ); /* nothing that is presented from now on may be missed */
++    list_add_tail( &offscreen_copies, &copy->entry );
++    pthread_mutex_unlock( &offscreen_copy_lock );
++    return copy;
++}
++
++static void destroy_offscreen_copy( struct offscreen_copy *copy )
++{
++    if (!copy) return;
++    pthread_mutex_lock( &offscreen_copy_lock );
++    list_remove( &copy->entry );
++    pXDamageDestroy( offscreen_copy_display, copy->damage );
++    if (copy->gc) XFreeGC( offscreen_copy_display, copy->gc );
++    XFlush( offscreen_copy_display );
++    pthread_mutex_unlock( &offscreen_copy_lock );
++    free( copy );
++}
++
++static void invalidate_offscreen_copy( struct offscreen_copy *copy )
++{
++    if (!copy) return;
++    pthread_mutex_lock( &offscreen_copy_lock );
++    copy->valid = FALSE;
++    pthread_mutex_unlock( &offscreen_copy_lock );
++}
++
++static void update_offscreen_copy( struct offscreen_copy *copy, Window dst, const RECT *rect, HRGN region )
++{
++    RGNDATA *data = NULL;
++
++    if (!copy) return;
++    if (region && !(data = X11DRV_GetRegionData( region, 0 )))
++    {
++        invalidate_offscreen_copy( copy );
++        return;
++    }
++
++    pthread_mutex_lock( &offscreen_copy_lock );
++    if (copy->dst != dst)
++    {
++        XGCValues values = {.subwindow_mode = IncludeInferiors, .graphics_exposures = False};
++        if (copy->gc) XFreeGC( offscreen_copy_display, copy->gc );
++        copy->gc = XCreateGC( offscreen_copy_display, dst, GCSubwindowMode | GCGraphicsExposures, &values );
++        copy->dst = dst;
++    }
++    if (data) XSetClipRectangles( offscreen_copy_display, copy->gc, rect->left, rect->top,
++                                  (XRectangle *)data->Buffer, data->rdh.nCount, YXBanded );
++    else XSetClipMask( offscreen_copy_display, copy->gc, None );
++    copy->rect = *rect;
++    copy->valid = TRUE;
++    pthread_mutex_unlock( &offscreen_copy_lock );
++    free( data );
++}
++
+ static void x11drv_client_surface_destroy( struct client_surface *client )
+ {
+     struct x11drv_client_surface *surface = impl_from_client_surface( client );
+@@ -265,6 +434,7 @@
+ 
+     TRACE( "%s\n", debugstr_client_surface( client ) );
+ 
++    destroy_offscreen_copy( surface->copy );
+     if (surface->colormap != default_colormap) XFreeColormap( gdi_display, surface->colormap );
+     if (surface->window) destroy_client_window( hwnd, surface->window );
+     if (surface->hdc_dst) NtGdiDeleteObjectApp( surface->hdc_dst );
+@@ -305,6 +475,7 @@
+     if (!mask) return;
+ 
+     surface->changes = changes;
++    invalidate_offscreen_copy( surface->copy ); /* until the next present */
+     TRACE( "client window %p/%lx, requesting position %d,%d size %d,%d mask %#x\n", hwnd,
+            surface->window, changes.x, changes.y, changes.width, changes.height, mask );
+     XConfigureWindow( gdi_display, surface->window, mask, &changes );
+@@ -331,6 +502,8 @@
+ 
+     if (!offscreen)
+     {
++        destroy_offscreen_copy( surface->copy );
++        surface->copy = NULL;
+ #ifdef SONAME_LIBXCOMPOSITE
+         if (usexcomposite) pXCompositeUnredirectWindow( gdi_display, surface->window, CompositeRedirectManual );
+ #endif
+@@ -359,6 +532,7 @@
+ #ifdef SONAME_LIBXCOMPOSITE
+         if (usexcomposite) pXCompositeRedirectWindow( gdi_display, surface->window, CompositeRedirectManual );
+ #endif
++        if (!surface->copy) surface->copy = create_offscreen_copy( surface->window );
+     }
+ 
+     if ((data = get_win_data( hwnd )))
+@@ -401,6 +575,12 @@
+         set_dc_drawable( surface->hdc_dst, window, &rect_dst, IncludeInferiors );
+     NtGdiExtSelectClipRgn( surface->hdc_dst, region, RGN_COPY );
+ 
++    /* do this first, a frame that arrives before is included in the copy below */
++    if (window && rect_dst.right - rect_dst.left == rect_src.right - rect_src.left &&
++        rect_dst.bottom - rect_dst.top == rect_src.bottom - rect_src.top)
++        update_offscreen_copy( surface->copy, window, &rect_dst, region );
++    else invalidate_offscreen_copy( surface->copy );
++
+     NtGdiStretchBlt( surface->hdc_dst, 0, 0, rect_dst.right - rect_dst.left, rect_dst.bottom - rect_dst.top,
+                      surface->hdc_src, 0, 0, rect_src.right - rect_src.left, rect_src.bottom - rect_src.top, SRCCOPY, 0 );
+     XFlush( gdi_display );
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -374,9 +374,11 @@
+ 
+     HDC hdc_src;
+     HDC hdc_dst;
++    struct offscreen_copy *copy; /* copies frames when they arrive in the offscreen window */
+ };
+ 
+ extern struct x11drv_client_surface *impl_from_client_surface( struct client_surface *client );
++extern Display *offscreen_copy_display;
+ 
+ extern void set_dc_drawable( HDC hdc, Drawable drawable, const RECT *rect, int mode );
+ extern Drawable get_dc_drawable( HDC hdc, RECT *rect );
+--- a/dlls/winex11.drv/x11drv_main.c
++++ b/dlls/winex11.drv/x11drv_main.c
+@@ -268,6 +268,9 @@
+  */
+ static int error_handler( Display *display, XErrorEvent *error_evt )
+ {
++    /* windows can disappear at any time, and this may be called from a thread without a TEB */
++    if (display == offscreen_copy_display) return 0;
++
+     if (err_callback && display == err_callback_display &&
+         (!error_evt->serial || error_evt->serial >= err_serial))
+     {

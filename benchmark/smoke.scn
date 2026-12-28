@@ -1,0 +1,14 @@
+# Two minutes: does the measurement itself work on this machine?
+base
+start
+popup menu.file            | click TL 18 39
+draw pcb.open_small 120    | open odrive\PCB.PcbDoc
+do                         | key 2
+fps  pcb.small.2d_pan pan 3
+draw pcb.small.to_3d_first | key 3
+fps  pcb.small.3d_orbit orbit 3
+lag  pcb.small.3d_cursor_lag move 5
+script Sheet               | odrive\Top.SchDoc
+memory mem.small
+script CloseAll 60
+quit

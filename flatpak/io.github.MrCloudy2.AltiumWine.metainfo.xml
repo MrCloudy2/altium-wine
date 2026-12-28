@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.MrCloudy2.AltiumWine</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LGPL-2.1-or-later</project_license>
+  <name>Altium Designer (Wine)</name>
+  <summary>Patched Wine and setup for Altium Designer</summary>
+  <description><p>Prepares a patched Wine for Altium Designer 26.12. Contains no Altium software: you need your own installer, account and licence. Not affiliated with or endorsed by Altium.</p></description>
+  <launchable type="desktop-id">io.github.MrCloudy2.AltiumWine.desktop</launchable>
+  <url type="homepage">https://github.com/MrCloudy2/altium-wine</url>
+  <developer id="io.github.mrcloudy2"><name>MrCloudy2</name></developer>
+  <content_rating type="oars-1.1"/>
+  <releases><release version="1.0" date="2026-12-28"/></releases>
+</component>
